@@ -5965,6 +5965,7 @@ export interface components {
             /** @description The first night spent in the new room. May be the first night of the segment currently covering it (then the whole segment changes room) or any later night (then the segment is split). Before today: MANAGER or above. */
             effectiveDate: string;
             roomId: string;
+            /** @description The physical room. Required (400 on this field, "A checked-in guest needs a room") for a `CHECKED_IN` guest moved from today or earlier - a guest in the house must have a room. `null` stays legal for a move that starts later. */
             roomUnitId?: string | null;
             rateMode?: components["schemas"]["RelocationRateMode"];
         };
@@ -5986,6 +5987,10 @@ export interface components {
             available: boolean;
             /** @description Set when `available` is `false` - the same wording `PATCH /bookings/{id}/schedule` would reject with. */
             reason: string | null;
+            /** @description True when this change would reopen a booking whose room is marked `PAID` (its price grows past what was paid, so it goes back to `CONFIRMED` and the guest owes the difference). Absent for a booking that is not `PAID` or whose price does not change. */
+            reopensPaid?: boolean;
+            /** @description Server-worded sentence for the confirm dialog, present together with `reopensPaid` or when a `PAID` booking's price drops ("the room stays paid, credit ..."). */
+            paidWarning?: string;
         };
         /** @description Response of `POST /bookings/{id}/relocate/quote`. Every figure is computed by the server with the same code the apply call uses, so what is shown before confirming is what is charged (to the satang). All amounts are decimal(10,2) strings of the *whole booking*. `totalPrice`, `nights`, `available` and `reason` mean what they do in `BookingScheduleQuote` (`totalPrice` is for `rateMode`, the mode that would be applied: the requested one, else the default for this move). */
         RelocationQuote: {
@@ -6011,6 +6016,10 @@ export interface components {
             newRateTotalPrice?: string | null;
             /** @description `newRateTotalPrice` minus `currentTotalPrice`, signed. Absent within one room type. */
             newRatePriceDifference?: string | null;
+            /** @description True when this change would reopen a booking whose room is marked `PAID` (its price grows past what was paid, so it goes back to `CONFIRMED` and the guest owes the difference). Absent for a booking that is not `PAID` or whose price does not change. */
+            reopensPaid?: boolean;
+            /** @description Server-worded sentence for the confirm dialog, present together with `reopensPaid` or when a `PAID` booking's price drops ("the room stays paid, credit ..."). */
+            paidWarning?: string;
         };
         /** @description Body of `POST /bookings/{id}/reprice` and `POST /bookings/{id}/reprice/quote`. */
         RepriceInput: {
@@ -6030,6 +6039,10 @@ export interface components {
             newTotalPrice: string;
             /** @description How many nights (today onward) this would touch. */
             nightsRepriced: number;
+            /** @description True when this change would reopen a booking whose room is marked `PAID` (its price grows past what was paid, so it goes back to `CONFIRMED` and the guest owes the difference). Absent for a booking that is not `PAID` or whose price does not change. */
+            reopensPaid?: boolean;
+            /** @description Server-worded sentence for the confirm dialog, present together with `reopensPaid` or when a `PAID` booking's price drops ("the room stays paid, credit ..."). */
+            paidWarning?: string;
         };
         /** @description One day's remaining-unit count for a room type, from the same server-side formula as `AvailabilityDay.availableCount` (`activeUnitCount - blockedUnits - bookedUnits` for that day) - deliberately **not** clamped at zero. A negative value is a real signal (e.g. more bookings/blocks than currently-active units, after a unit was deactivated), not noise - clients must render it distinctly, not hide or floor it. */
         RoomTypeDailyAvailability: {
