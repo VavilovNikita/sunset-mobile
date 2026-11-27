@@ -18,6 +18,7 @@ import {
   menuCategories,
   menuForOrder,
   orderLabel,
+  validateCancelReason,
   validateVoidReason,
 } from "../../../../lib/pos";
 import { useSignedIn } from "../../../../lib/session";
@@ -341,7 +342,7 @@ function CancelSentDialog({ order, onClose, onDone }: { order: Order; onClose: (
   const action = useAction();
 
   function submit() {
-    const problem = validateVoidReason(reason);
+    const problem = validateCancelReason(reason);
     if (problem) {
       action.setError(problem);
       return;

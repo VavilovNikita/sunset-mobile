@@ -3364,8 +3364,10 @@ paths:
         (`booking.roomUnitId` - this is the moment a key is handed over) and while
         `occupancyStatus` is `EXPECTED` or `NO_SHOW` (a guest who no-showed can still turn up
         late and check in normally). A `CANCELLED` booking cannot be checked in, and neither can
-        one before its `checkIn` date (the hotel's today) - both 409. Checking into a `DIRTY` room
-        is allowed, not blocked - see `CheckInResult.warning`. Recorded in the audit log.
+        one before its `checkIn` date (the hotel's today) - both 409. A room that still has another
+        guest checked into it - overstaying, or due out today and not checked out yet - is a 409
+        naming that guest (see `TodayBoardEntry.roomOccupant`). Checking into a `DIRTY` room is
+        allowed, not blocked - see `CheckInResult.warning`. Recorded in the audit log.
       responses:
         "200":
           description: Checked in, with a warning set if the room wasn't clean.
@@ -3392,7 +3394,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorMessage"
         "409":
-          description: Already checked in or already checked out, the booking is `CANCELLED`, or its check-in date has not arrived yet.
+          description: >
+            Already checked in or already checked out, the booking is `CANCELLED`, its check-in
+            date has not arrived yet, or another guest is still checked into the room.
           content:
             application/json:
               schema:
@@ -12117,6 +12121,8 @@ paths:
         not configured" the moment they open. `telegramConfigured` is false while the server has no
         `TELEGRAM_BOT_TOKEN`. `botUsername` is null until the server has asked Telegram for it once
         (it does so by itself within seconds of starting, and again while it is unknown).
+        `manualFeedConfigured` / `manualFeedReadAt` say whether the server reads the staff manual's list of
+        "What's new" notes, and when it last did.
       responses:
         "200":
           description: The status.
@@ -13145,7 +13151,7 @@ components:
         `reason`) when the stay can't be shortened through a schedule change - most often a
         relocated stay whose last room starts after today; release those nights with the
         relocation tools first.
-      required: [early, shortenable, reason, shortenedCheckOut, nightsReleased, unusedNightsAmount, currentRoomTotal, shortenedRoomTotal, outstandingBalance, shortenedOutstandingBalance]
+      required: [early, shortenable, reason, shortenedCheckOut, nightsReleased, unusedNightsAmount, currentRoomTotal, shortenedRoomTotal, outstandingBalance, shortenedOutstandingBalance, balanceDueNow, tonightNotCharged]
       properties:
         early:
           type: boolean
@@ -13176,7 +13182,20 @@ components:
             unused nights. Equals `currentRoomTotal` unless `shortenable`.
         outstandingBalance:
           type: string
-          description: Decimal(10,2) as a string - `BookingFolio.balanceDue` now, before any change.
+          description: >
+            Decimal(10,2) as a string - what the guest would owe right after checking out now without shortening the
+            stay: `balanceDueNow` less tonight's overstay night, which a check-out does not charge. Equals
+            `CheckOutResult.outstandingBalance` of a check-out without `shortenStay`.
+        balanceDueNow:
+          type: string
+          description: >
+            Decimal(10,2) as a string - `BookingFolio.balanceDue` (`Booking.balanceDue`) at this moment, tonight's
+            overstay night included when it has been charged. The figure the Today board shows as owed.
+        tonightNotCharged:
+          type: boolean
+          description: >
+            True when tonight's overstay night is in `balanceDueNow` and checking out today releases it - the reason
+            the two figures differ, and the only case a screen has to show both.
         shortenedOutstandingBalance:
           type: string
           description: >
@@ -13231,6 +13250,29 @@ components:
             The one rule for this lives in `OverstayRule` - an overdue guest is still in the house
             and still occupies their room tonight, on every screen. Same figure the night audit's
             missed departures show.
+        roomOccupant:
+          $ref: "#/components/schemas/TodayBoardRoomOccupant"
+
+    TodayBoardRoomOccupant:
+      type: object
+      description: >
+        Another guest still checked into the room an arrival would check into: `POST /bookings/{id}/check-in`
+        answers 409 until that guest is checked out or the arrival is moved to another room. Set on a
+        `TodayBoard.arrivingToday` entry and on `GET /bookings/{id}` (`Booking.roomOccupant`); absent or
+        null otherwise.
+      required: [bookingId, guestName, overdueDays]
+      properties:
+        bookingId:
+          type: string
+          description: The booking of the guest in the room.
+        guestName:
+          type: string
+        overdueDays:
+          type: integer
+          minimum: 0
+          description: >
+            How many days past their `checkOut` that guest is (see `OverstayRule`); `0` when they
+            are simply not checked out yet (due out today).
 
     TodayBoard:
       type: object
@@ -14238,8 +14280,10 @@ components:
       description: >
         The booking a room unit is showing on the map right now - either a guest checked in this
         moment, or, only when the unit isn't currently occupied, a guest expected to check in
-        today. Never both - a unit shows at most one of these.
-      required: [bookingId, guestName, checkOut, occupancyStatus, outstandingBalance]
+        today. Never both - a unit shows at most one of these. "The unit" is the one the stay is in
+        today, not the booking's last one: a guest with a move planned for a later night is shown
+        where they are.
+      required: [bookingId, guestName, checkOut, occupancyStatus, outstandingBalance, owes]
       properties:
         bookingId:
           type: string
@@ -14250,6 +14294,9 @@ components:
           pattern: '^\d{4}-\d{2}-\d{2}$'
         occupancyStatus:
           $ref: "#/components/schemas/OccupancyStatus"
+        owes:
+          type: boolean
+          description: As `Booking.owes` - the balance has fallen due. False for an arrival who is merely unpaid.
         outstandingBalance:
           type: string
           description: >
@@ -14339,6 +14386,21 @@ components:
           description: >
             Computed at read time, not a stored alert - reuses this existing per-unit carrier
             rather than a new notification mechanism (see that schema's own `blockExpired`).
+        waitingArrival:
+          allOf:
+            - $ref: "#/components/schemas/PropertyMapWaitingArrival"
+          description: >
+            A guest arriving into this room today who cannot be checked in because `currentBooking` (another
+            guest) is still checked into it. Absent otherwise.
+
+    PropertyMapWaitingArrival:
+      type: object
+      required: [bookingId, guestName]
+      properties:
+        bookingId:
+          type: string
+        guestName:
+          type: string
 
     PropertyMap:
       type: object
@@ -15138,6 +15200,19 @@ components:
           description: The booking's stay broken into room legs, ordered by `checkIn` ascending. See `BookingSegment`'s description.
           items:
             $ref: "#/components/schemas/BookingSegment"
+        currentSegmentId:
+          type: string
+          description: >
+            The `segments` entry the stay is in today (hotel date): the one holding tonight; before the first night the
+            first; from the departure day on the last. For a guest in the house its room is where they are now -
+            `roomUnit` is the *last* segment's room, which a move planned for a later night has not reached yet.
+        roomOccupant:
+          allOf:
+            - $ref: "#/components/schemas/TodayBoardRoomOccupant"
+          description: >
+            Only on `GET /bookings/{id}`, for a booking that can be checked in today (not cancelled, not checked in
+            yet, a room assigned, `checkIn` not in the future) whose room still has another guest checked into it.
+            Absent otherwise, and absent from every list.
         createdAt:
           type: string
           format: date-time
@@ -19484,6 +19559,11 @@ components:
           type: string
         voidReason:
           type: string
+        voidedByCorrectionId:
+          type: string
+          description: >
+            The correction that voided this punch - the same value as `correctionId` on the punches that correction
+            recorded. A correction of a day with no punches voids nothing: it is known by `correctionId` alone.
 
     AttendanceDayCorrectionInput:
       type: object
@@ -21565,7 +21645,7 @@ components:
 
     NotificationType:
       type: string
-      enum: [LATE, ABSENT, BLOCK_CREATED, BLOCK_LAST_DAY, BLOCK_EXPIRED_OPEN, TERMINAL_OFFLINE, TERMINAL_ONLINE, SHIFT_REQUEST_NEW, SHIFT_REQUEST_DECIDED, SHIFT_REQUEST_EXPIRED, SHIFT_REQUEST_REMINDER, SHIFT_EVE_REMINDER, ROSTER_CHANGED, MORNING_SUMMARY, THERAPIST_MORNING]
+      enum: [LATE, ABSENT, BLOCK_CREATED, BLOCK_LAST_DAY, BLOCK_EXPIRED_OPEN, TERMINAL_OFFLINE, TERMINAL_ONLINE, SHIFT_REQUEST_NEW, SHIFT_REQUEST_DECIDED, SHIFT_REQUEST_EXPIRED, SHIFT_REQUEST_REMINDER, SHIFT_EVE_REMINDER, ROSTER_CHANGED, MORNING_SUMMARY, THERAPIST_MORNING, MANUAL_UPDATED]
       description: >
         `LATE` - an employee has not clocked in `lateGraceMinutes` after the planned start of a
         shift interval (to them and to the late-recipients). `ABSENT` - still not there
@@ -21581,7 +21661,9 @@ components:
         `ROSTER_CHANGED` - a manager changed an employee's shift on a day (one message per employee and day);
         `MORNING_SUMMARY` - the hotel's morning summary (arrivals, departures, in house, occupancy, rooms, staff,
         waiting requests) to the director recipients, once a day; `THERAPIST_MORNING` - "N procedures today, the
-        first at 10:00", to a therapist who switched it on, once a day.
+        first at 10:00", to a therapist who switched it on, once a day; `MANUAL_UPDATED` - the staff manual's
+        "What's new" has a new note: its title, summary and link, to the director recipients, one message a hotel day
+        at most.
 
     NotificationDeliveryStatus:
       type: string
@@ -22122,7 +22204,7 @@ components:
 
     NotificationStatus:
       type: object
-      required: [telegramConfigured, consecutiveFailures, telegramRoute, telegramProxyConfigured]
+      required: [telegramConfigured, consecutiveFailures, telegramRoute, telegramProxyConfigured, manualFeedConfigured, manualFeedUnreadable]
       properties:
         telegramConfigured:
           type: boolean
@@ -22157,6 +22239,29 @@ components:
         telegramProxyConfigured:
           type: boolean
           description: Whether `TELEGRAM_PROXY` is set. The proxy's address is never returned.
+        manualFeedConfigured:
+          type: boolean
+          description: |
+            Whether the server is told where the staff manual's list of notes is (`MANUAL_UPDATES_FILE`). False = nothing
+            is read and no `MANUAL_UPDATED` message is ever raised. The path is never returned.
+        manualFeedReadAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            When that list was last read successfully. Absent while it never was since the server started (in memory only):
+            not configured, the first read is still to come, or the file is missing or unreadable.
+        manualFeedFailingSince:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the current series of failed reads of that list began. Absent while it is read.
+        manualFeedUnreadable:
+          type: boolean
+          description: |
+            True when the list is configured but cannot be relied on: the last read failed, or none has succeeded for
+            longer than two sweep intervals (counted from the server's start while none ever has). False when not
+            configured. The path is never returned.
 
     NotificationSettings:
       type: object
@@ -22178,6 +22283,7 @@ components:
         - defaultLanguage
         - lateRecipientUserIds
         - directorUserIds
+        - manualUpdatesEnabled
         - updatedAt
       properties:
         lateEnabled:
@@ -22240,13 +22346,18 @@ components:
           items:
             type: string
           description: Who is told about absences, terminal outages and blocks nobody on shift can take.
+        manualUpdatesEnabled:
+          type: boolean
+          description: >
+            Tell the director recipients when the staff manual's "What's new" has a new note (default on), one message a
+            hotel day at most. Notes the server sees while it is off are never sent later.
         updatedAt:
           type: string
           format: date-time
 
     NotificationSettingsUpdateInput:
       type: object
-      description: Body of `PUT /settings/notifications` - every field of `NotificationSettings` except `minLateGraceMinutes` and `updatedAt`.
+      description: Body of `PUT /settings/notifications` - every field of `NotificationSettings` except `minLateGraceMinutes` and `updatedAt`; all required but `manualUpdatesEnabled`.
       required:
         - lateEnabled
         - lateGraceMinutes
@@ -22312,6 +22423,9 @@ components:
           maxItems: 200
           items:
             type: string
+        manualUpdatesEnabled:
+          type: boolean
+          description: As in `NotificationSettings`. The one optional field - left out, the setting stays as it is.
 
     NotificationStaffMember:
       type: object

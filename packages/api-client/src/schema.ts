@@ -1203,7 +1203,7 @@ export interface paths {
         put?: never;
         /**
          * Mark a guest as physically checked in
-         * @description Requires CASHIER or above. Only legal once a physical room is assigned (`booking.roomUnitId` - this is the moment a key is handed over) and while `occupancyStatus` is `EXPECTED` or `NO_SHOW` (a guest who no-showed can still turn up late and check in normally). A `CANCELLED` booking cannot be checked in, and neither can one before its `checkIn` date (the hotel's today) - both 409. Checking into a `DIRTY` room is allowed, not blocked - see `CheckInResult.warning`. Recorded in the audit log.
+         * @description Requires CASHIER or above. Only legal once a physical room is assigned (`booking.roomUnitId` - this is the moment a key is handed over) and while `occupancyStatus` is `EXPECTED` or `NO_SHOW` (a guest who no-showed can still turn up late and check in normally). A `CANCELLED` booking cannot be checked in, and neither can one before its `checkIn` date (the hotel's today) - both 409. A room that still has another guest checked into it - overstaying, or due out today and not checked out yet - is a 409 naming that guest (see `TodayBoardEntry.roomOccupant`). Checking into a `DIRTY` room is allowed, not blocked - see `CheckInResult.warning`. Recorded in the audit log.
          */
         post: operations["checkInBooking"];
         delete?: never;
@@ -4994,7 +4994,7 @@ export interface paths {
         };
         /**
          * Whether notifications can be delivered at all
-         * @description Requires MANAGER or above. Answers from the server's own configuration and its cached `getMe` answer - **no call to Telegram** per request - so the pages can say "Telegram is not configured" the moment they open. `telegramConfigured` is false while the server has no `TELEGRAM_BOT_TOKEN`. `botUsername` is null until the server has asked Telegram for it once (it does so by itself within seconds of starting, and again while it is unknown).
+         * @description Requires MANAGER or above. Answers from the server's own configuration and its cached `getMe` answer - **no call to Telegram** per request - so the pages can say "Telegram is not configured" the moment they open. `telegramConfigured` is false while the server has no `TELEGRAM_BOT_TOKEN`. `botUsername` is null until the server has asked Telegram for it once (it does so by itself within seconds of starting, and again while it is unknown). `manualFeedConfigured` / `manualFeedReadAt` say whether the server reads the staff manual's list of "What's new" notes, and when it last did.
          */
         get: operations["getNotificationStatus"];
         put?: never;
@@ -5468,8 +5468,12 @@ export interface components {
             currentRoomTotal: string;
             /** @description Decimal(10,2) as a string - the room total after shortening without charging the unused nights. Equals `currentRoomTotal` unless `shortenable`. */
             shortenedRoomTotal: string;
-            /** @description Decimal(10,2) as a string - `BookingFolio.balanceDue` now, before any change. */
+            /** @description Decimal(10,2) as a string - what the guest would owe right after checking out now without shortening the stay: `balanceDueNow` less tonight's overstay night, which a check-out does not charge. Equals `CheckOutResult.outstandingBalance` of a check-out without `shortenStay`. */
             outstandingBalance: string;
+            /** @description Decimal(10,2) as a string - `BookingFolio.balanceDue` (`Booking.balanceDue`) at this moment, tonight's overstay night included when it has been charged. The figure the Today board shows as owed. */
+            balanceDueNow: string;
+            /** @description True when tonight's overstay night is in `balanceDueNow` and checking out today releases it - the reason the two figures differ, and the only case a screen has to show both. */
+            tonightNotCharged: boolean;
             /** @description Decimal(10,2) as a string - `BookingFolio.balanceDue` as it would be after shortening without charging the unused nights (folio payments, POS charges and `PAID` applied the same way). Charging them keeps the room total, so that choice's balance is `outstandingBalance`. Equals `outstandingBalance` unless `shortenable`. */
             shortenedOutstandingBalance: string;
         };
@@ -5490,6 +5494,15 @@ export interface components {
             overstayIncludesTonight?: boolean;
             /** @description How many days past `checkOut` a still-`CHECKED_IN` guest is (`0` when not overdue). The one rule for this lives in `OverstayRule` - an overdue guest is still in the house and still occupies their room tonight, on every screen. Same figure the night audit's missed departures show. */
             overdueDays?: number;
+            roomOccupant?: components["schemas"]["TodayBoardRoomOccupant"];
+        };
+        /** @description Another guest still checked into the room an arrival would check into: `POST /bookings/{id}/check-in` answers 409 until that guest is checked out or the arrival is moved to another room. Set on a `TodayBoard.arrivingToday` entry and on `GET /bookings/{id}` (`Booking.roomOccupant`); absent or null otherwise. */
+        TodayBoardRoomOccupant: {
+            /** @description The booking of the guest in the room. */
+            bookingId: string;
+            guestName: string;
+            /** @description How many days past their `checkOut` that guest is (see `OverstayRule`); `0` when they are simply not checked out yet (due out today). */
+            overdueDays: number;
         };
         /** @description Response of `GET /bookings/today` - the front desk's daily working set, in the three groups reception actually thinks in. `arrivingToday` (`checkIn` = today, `occupancyStatus` = `EXPECTED`), `departingToday` (`checkOut` on or before today, `occupancyStatus` = `CHECKED_IN` - an overdue guest who should have left on an earlier day is still due out, see `TodayBoardEntry.overdueDays`), or `inHouse` (`occupancyStatus` = `CHECKED_IN`, regardless of date - a guest mid-stay, not just one departing today; `departingToday` is a subset by date, not a separate population). A booking marked `NO_SHOW` or already `CHECKED_OUT` today appears in none of the three - it's no longer part of today's open work. */
         TodayBoard: {
@@ -5847,12 +5860,14 @@ export interface components {
             /** @description True when this task has a linked block whose `toDate` has already passed while the task is still open - the room has silently returned to sale while still broken. The one state this field exists to catch; everything else about the task is informational. */
             blockExpired: boolean;
         };
-        /** @description The booking a room unit is showing on the map right now - either a guest checked in this moment, or, only when the unit isn't currently occupied, a guest expected to check in today. Never both - a unit shows at most one of these. */
+        /** @description The booking a room unit is showing on the map right now - either a guest checked in this moment, or, only when the unit isn't currently occupied, a guest expected to check in today. Never both - a unit shows at most one of these. "The unit" is the one the stay is in today, not the booking's last one: a guest with a move planned for a later night is shown where they are. */
         PropertyMapCurrentBooking: {
             bookingId: string;
             guestName: string;
             checkOut: string;
             occupancyStatus: components["schemas"]["OccupancyStatus"];
+            /** @description As `Booking.owes` - the balance has fallen due. False for an arrival who is merely unpaid. */
+            owes: boolean;
             /** @description Decimal(10,2) as a string, from `BookingService#computeOutstandingBalance` - the same PAID-aware figure the check-out warning and `TodayBoardEntry` already use, not re-derived. */
             outstandingBalance: string;
             /** @description How many days past `checkOut` a still-`CHECKED_IN` guest is (`0` when not overdue). The one rule for this lives in `OverstayRule` - an overdue guest is still in the house and still occupies their room tonight, on every screen. Same figure the night audit's missed departures show. */
@@ -5878,6 +5893,12 @@ export interface components {
             activeBlock: components["schemas"]["PropertyMapActiveBlock"];
             /** @description Computed at read time, not a stored alert - reuses this existing per-unit carrier rather than a new notification mechanism (see that schema's own `blockExpired`). */
             openMaintenanceTask: components["schemas"]["PropertyMapMaintenanceTask"];
+            /** @description A guest arriving into this room today who cannot be checked in because `currentBooking` (another guest) is still checked into it. Absent otherwise. */
+            waitingArrival?: components["schemas"]["PropertyMapWaitingArrival"];
+        };
+        PropertyMapWaitingArrival: {
+            bookingId: string;
+            guestName: string;
         };
         /** @description Body of `GET /property-map` - the front desk's visual map: every physical room (placed on the map or not), enriched with today's occupancy/housekeeping/debt/block state, plus the current background image. A dedicated addition to `TodayBoard`/the booking calendar, not a replacement for either. */
         PropertyMap: {
@@ -6162,6 +6183,10 @@ export interface components {
             cancellationReason: string | null;
             /** @description The booking's stay broken into room legs, ordered by `checkIn` ascending. See `BookingSegment`'s description. */
             segments: components["schemas"]["BookingSegment"][];
+            /** @description The `segments` entry the stay is in today (hotel date): the one holding tonight; before the first night the first; from the departure day on the last. For a guest in the house its room is where they are now - `roomUnit` is the *last* segment's room, which a move planned for a later night has not reached yet. */
+            currentSegmentId?: string;
+            /** @description Only on `GET /bookings/{id}`, for a booking that can be checked in today (not cancelled, not checked in yet, a room assigned, `checkIn` not in the future) whose room still has another guest checked into it. Absent otherwise, and absent from every list. */
+            roomOccupant?: components["schemas"]["TodayBoardRoomOccupant"];
             /** Format: date-time */
             createdAt: string;
             /** Format: date-time */
@@ -7814,6 +7839,8 @@ export interface components {
             voidedAt?: string;
             voidedByEmail?: string;
             voidReason?: string;
+            /** @description The correction that voided this punch - the same value as `correctionId` on the punches that correction recorded. A correction of a day with no punches voids nothing: it is known by `correctionId` alone. */
+            voidedByCorrectionId?: string;
         };
         /** @description Body of `PUT /attendance/day`. */
         AttendanceDayCorrectionInput: {
@@ -8742,10 +8769,10 @@ export interface components {
          */
         NotificationLanguage: "EN" | "TH" | "RU";
         /**
-         * @description `LATE` - an employee has not clocked in `lateGraceMinutes` after the planned start of a shift interval (to them and to the late-recipients). `ABSENT` - still not there `absenceMinutes` after it (to the director recipients). `BLOCK_CREATED`, `BLOCK_LAST_DAY` (the morning of the block's last day) and `BLOCK_EXPIRED_OPEN` (every morning while the block's maintenance task is not DONE) go to whoever is on shift with the block's responsible function, otherwise to the director recipients. `TERMINAL_OFFLINE` / `TERMINAL_ONLINE` - an attendance terminal went silent / came back (to the director recipients). `SHIFT_REQUEST_NEW` - a shift request waits for a decision (to the deciders, with Approve / Reject buttons in Telegram); `SHIFT_REQUEST_DECIDED` / `SHIFT_REQUEST_EXPIRED` - the outcome (to the employee); `SHIFT_REQUEST_REMINDER` - a request has waited too long (to the deciders); `SHIFT_EVE_REMINDER` - tomorrow's shift, the evening before, to those who asked for it; `ROSTER_CHANGED` - a manager changed an employee's shift on a day (one message per employee and day); `MORNING_SUMMARY` - the hotel's morning summary (arrivals, departures, in house, occupancy, rooms, staff, waiting requests) to the director recipients, once a day; `THERAPIST_MORNING` - "N procedures today, the first at 10:00", to a therapist who switched it on, once a day.
+         * @description `LATE` - an employee has not clocked in `lateGraceMinutes` after the planned start of a shift interval (to them and to the late-recipients). `ABSENT` - still not there `absenceMinutes` after it (to the director recipients). `BLOCK_CREATED`, `BLOCK_LAST_DAY` (the morning of the block's last day) and `BLOCK_EXPIRED_OPEN` (every morning while the block's maintenance task is not DONE) go to whoever is on shift with the block's responsible function, otherwise to the director recipients. `TERMINAL_OFFLINE` / `TERMINAL_ONLINE` - an attendance terminal went silent / came back (to the director recipients). `SHIFT_REQUEST_NEW` - a shift request waits for a decision (to the deciders, with Approve / Reject buttons in Telegram); `SHIFT_REQUEST_DECIDED` / `SHIFT_REQUEST_EXPIRED` - the outcome (to the employee); `SHIFT_REQUEST_REMINDER` - a request has waited too long (to the deciders); `SHIFT_EVE_REMINDER` - tomorrow's shift, the evening before, to those who asked for it; `ROSTER_CHANGED` - a manager changed an employee's shift on a day (one message per employee and day); `MORNING_SUMMARY` - the hotel's morning summary (arrivals, departures, in house, occupancy, rooms, staff, waiting requests) to the director recipients, once a day; `THERAPIST_MORNING` - "N procedures today, the first at 10:00", to a therapist who switched it on, once a day; `MANUAL_UPDATED` - the staff manual's "What's new" has a new note: its title, summary and link, to the director recipients, one message a hotel day at most.
          * @enum {string}
          */
-        NotificationType: "LATE" | "ABSENT" | "BLOCK_CREATED" | "BLOCK_LAST_DAY" | "BLOCK_EXPIRED_OPEN" | "TERMINAL_OFFLINE" | "TERMINAL_ONLINE" | "SHIFT_REQUEST_NEW" | "SHIFT_REQUEST_DECIDED" | "SHIFT_REQUEST_EXPIRED" | "SHIFT_REQUEST_REMINDER" | "SHIFT_EVE_REMINDER" | "ROSTER_CHANGED" | "MORNING_SUMMARY" | "THERAPIST_MORNING";
+        NotificationType: "LATE" | "ABSENT" | "BLOCK_CREATED" | "BLOCK_LAST_DAY" | "BLOCK_EXPIRED_OPEN" | "TERMINAL_OFFLINE" | "TERMINAL_ONLINE" | "SHIFT_REQUEST_NEW" | "SHIFT_REQUEST_DECIDED" | "SHIFT_REQUEST_EXPIRED" | "SHIFT_REQUEST_REMINDER" | "SHIFT_EVE_REMINDER" | "ROSTER_CHANGED" | "MORNING_SUMMARY" | "THERAPIST_MORNING" | "MANUAL_UPDATED";
         /** @enum {string} */
         NotificationDeliveryStatus: "PENDING" | "SENT" | "FAILED" | "NO_CHANNEL";
         /**
@@ -8997,6 +9024,28 @@ export interface components {
             telegramRoute: "DIRECT" | "PROXY";
             /** @description Whether `TELEGRAM_PROXY` is set. The proxy's address is never returned. */
             telegramProxyConfigured: boolean;
+            /**
+             * @description Whether the server is told where the staff manual's list of notes is (`MANUAL_UPDATES_FILE`). False = nothing
+             *     is read and no `MANUAL_UPDATED` message is ever raised. The path is never returned.
+             */
+            manualFeedConfigured: boolean;
+            /**
+             * Format: date-time
+             * @description When that list was last read successfully. Absent while it never was since the server started (in memory only):
+             *     not configured, the first read is still to come, or the file is missing or unreadable.
+             */
+            manualFeedReadAt?: string | null;
+            /**
+             * Format: date-time
+             * @description When the current series of failed reads of that list began. Absent while it is read.
+             */
+            manualFeedFailingSince?: string | null;
+            /**
+             * @description True when the list is configured but cannot be relied on: the last read failed, or none has succeeded for
+             *     longer than two sweep intervals (counted from the server's start while none ever has). False when not
+             *     configured. The path is never returned.
+             */
+            manualFeedUnreadable: boolean;
         };
         NotificationSettings: {
             lateEnabled: boolean;
@@ -9025,10 +9074,12 @@ export interface components {
             lateRecipientUserIds: string[];
             /** @description Who is told about absences, terminal outages and blocks nobody on shift can take. */
             directorUserIds: string[];
+            /** @description Tell the director recipients when the staff manual's "What's new" has a new note (default on), one message a hotel day at most. Notes the server sees while it is off are never sent later. */
+            manualUpdatesEnabled: boolean;
             /** Format: date-time */
             updatedAt: string;
         };
-        /** @description Body of `PUT /settings/notifications` - every field of `NotificationSettings` except `minLateGraceMinutes` and `updatedAt`. */
+        /** @description Body of `PUT /settings/notifications` - every field of `NotificationSettings` except `minLateGraceMinutes` and `updatedAt`; all required but `manualUpdatesEnabled`. */
         NotificationSettingsUpdateInput: {
             lateEnabled: boolean;
             lateGraceMinutes: number;
@@ -9046,6 +9097,8 @@ export interface components {
             defaultLanguage: components["schemas"]["NotificationLanguage"];
             lateRecipientUserIds: string[];
             directorUserIds: string[];
+            /** @description As in `NotificationSettings`. The one optional field - left out, the setting stays as it is. */
+            manualUpdatesEnabled?: boolean;
         };
         NotificationStaffMember: {
             userId: string;
@@ -12281,7 +12334,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorMessage"];
                 };
             };
-            /** @description Already checked in or already checked out, the booking is `CANCELLED`, or its check-in date has not arrived yet. */
+            /** @description Already checked in or already checked out, the booking is `CANCELLED`, its check-in date has not arrived yet, or another guest is still checked into the room. */
             409: {
                 headers: {
                     [name: string]: unknown;

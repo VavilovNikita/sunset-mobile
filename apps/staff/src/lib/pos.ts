@@ -41,8 +41,17 @@ export function orderLabel(order: Pick<Order, "number" | "id">): string {
 
 export const VOID_REASON_MIN = 3;
 export function validateVoidReason(reason: string): string | null {
+  return reasonProblem(reason, "Say why this item is being voided.");
+}
+
+/** Cancelling a whole sent order needs a reason too (the server voids every line with it), asked in its own words. */
+export function validateCancelReason(reason: string): string | null {
+  return reasonProblem(reason, "Say why this order is being cancelled.");
+}
+
+function reasonProblem(reason: string, missing: string): string | null {
   const trimmed = reason.trim();
-  if (trimmed.length < VOID_REASON_MIN) return "Say why this item is being voided.";
+  if (trimmed.length < VOID_REASON_MIN) return missing;
   if (trimmed.length > 500) return "Keep the reason under 500 characters.";
   return null;
 }

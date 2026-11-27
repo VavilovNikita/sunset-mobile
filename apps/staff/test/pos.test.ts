@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canEditLine, canVoidLine, isChargeableBooking, menuForOrder, orderLabel, tablelessOpenOrders, validateVoidReason } from "../src/lib/pos";
+import { canEditLine, canVoidLine, isChargeableBooking, menuForOrder, orderLabel, tablelessOpenOrders, validateCancelReason, validateVoidReason } from "../src/lib/pos";
 import { mergePrintJobLists, notPrintedBannerText, printerHealth, summarizeNotPrinted } from "../src/lib/printQueue";
 
 const item = (id: string, department: "KITCHEN" | "BAR" | "SPA", isAvailable = true) =>
@@ -23,6 +23,12 @@ describe("line rules", () => {
     expect(canVoidLine({ status: "SENT" }, { sentAt: "2026-10-03T10:00:00Z" })).toBe(true);
     expect(canVoidLine({ status: "PAID" }, { sentAt: "2026-10-03T10:00:00Z" })).toBe(false);
   });
+  it("cancelling an order asks for its reason in its own words", () => {
+    expect(validateCancelReason(" ")).toBe("Say why this order is being cancelled.");
+    expect(validateVoidReason(" ")).toBe("Say why this item is being voided.");
+    expect(validateCancelReason("guest left")).toBeNull();
+  });
+
   it("a void needs a reason", () => {
     expect(validateVoidReason("  ")).not.toBeNull();
     expect(validateVoidReason("guest changed mind")).toBeNull();
