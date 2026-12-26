@@ -548,6 +548,26 @@ export interface paths {
         patch: operations["updateRoomUnit"];
         trace?: never;
     };
+    "/housekeeping/rooms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every physical room's cleaning state and whether someone is in it
+         * @description Requires CASHIER or above, **or the HOUSEKEEPER job function whatever the role** - the Housekeeping page's one read. Occupancy is `GET /property-map`'s own, without anything that endpoint knows about the guest: no names, no booking ids, no amounts, no block reason, no maintenance text.
+         */
+        get: operations["listHousekeepingRooms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/room-units/{id}/housekeeping": {
         parameters: {
             query?: never;
@@ -565,7 +585,7 @@ export interface paths {
         head?: never;
         /**
          * Mark a physical room clean or dirty
-         * @description Requires CASHIER or above - deliberately a lower bar than the rest of `/room-units/**` (MANAGER+), since front desk is who actually needs to flip this day to day. Independent of `PATCH /room-units/{id}` (label/isActive) and of `RoomUnitBlock` (which pulls a unit off sale for a reason, not a cleaning state) - see `HousekeepingStatus`'s own description.
+         * @description Requires CASHIER or above, or the HOUSEKEEPER job function whatever the role - deliberately a lower bar than the rest of `/room-units/**` (MANAGER+), since front desk and housekeeping are who actually flip this day to day. Independent of `PATCH /room-units/{id}` (label/isActive) and of `RoomUnitBlock` (which pulls a unit off sale for a reason, not a cleaning state) - see `HousekeepingStatus`'s own description.
          */
         patch: operations["updateRoomUnitHousekeeping"];
         trace?: never;
@@ -872,6 +892,10 @@ export interface paths {
         /**
          * Assign or unassign the physical room for a booking
          * @description Requires CASHIER or above. One endpoint for both directions: a non-null `roomUnitId` assigns that physical room to the booking, `null` clears the assignment. Deliberately not part of `PATCH /bookings/{id}` - room assignment has its own validation (same room type, active, free for the whole stay) and its own race-safety story (SERIALIZABLE, same pattern as `POST /bookings`), so it gets its own operation. Only legal while the booking has exactly one segment (see `Booking.segments`) - once a booking has been split by `POST /bookings/{id}/relocate`, "the room" is no longer a single well-defined value this endpoint's one `roomUnitId` can express. `PUT /bookings/{id}/segments/{segmentId}/ room-unit` is the sibling built for that case - the same validation and race-safety story, addressed at a named segment instead of implicitly "the sole segment"; this endpoint stays as the convenient shorthand for the common never-relocated case, it isn't superseded by the sibling existing. `relocate`/`undo-relocation` remain the tools for anything that also changes dates.
+         *     **A night already slept stays in the room it was slept in** (the same rule for a swap and for a schedule change with a room). A guest in the house (`CHECKED_IN`) whose part of the stay has nights slept since check-in *and* nights from today on is moved from today instead: the same write as `POST /bookings/{id}/relocate` within one room type (`KEEP_RATE`), so the slept nights stay in the old room, the history says `BOOKING_RELOCATED`, the old room is marked dirty and the response carries `roomMoveNote`. Clearing the room there is a 400 on `roomUnitId`. A guest waiting for a room (`Booking.pendingRoomMove`) has the nights since the move recorded in the room they were in. The whole segment changes room for a part that begins today, for a guest not yet checked in, and for a guest who checked in today (nothing slept yet - unless somebody else holds the earlier nights in the new room, which then stay in the old one). A guest due out today or past check-out has no night left to split off: the whole last segment changes and the history says the earlier nights are now recorded in the new room. So the new room must have been free on every one of them (for a guest past check-out up to last night, nights anybody else slept past their own check-out included): 409 "Room X is taken by <name> on nights <guest> has already slept." ending in "Extend the stay first, then move from today." (past check-out) or "Check out, or extend and move from today." (due out today). A finished part of the stay is a 400 "These nights have passed; use Relocate from a past date (manager)".
+         *     The first night slept is the hotel day of check-in - or the day before it, for a check-in before 06:00 on a day after the arrival date.
+         *     The room of a stay that is over is not changed: 409 for a `CHECKED_OUT` or `CANCELLED` booking, as for a change of its dates.
+         *     A guest past check-out sleeps in their room tonight, so a new room must also be free tonight (not blocked, not booked by anybody else): 409 naming the guest it is booked for. The same holds for every other write that changes such a guest's room.
          */
         put: operations["assignBookingRoomUnit"];
         post?: never;
@@ -895,6 +919,7 @@ export interface paths {
         /**
          * Assign or unassign the physical room for one segment of a booking
          * @description Requires CASHIER or above. The sibling `PUT /bookings/{id}/room-unit` was built for - same validation (same room type as this segment's own `roomId`, active, free for this segment's own dates) and the same SERIALIZABLE race-safety story, just addressed at a named segment instead of implicitly "the sole segment", so it works on any segment of any booking regardless of how many segments it has. Never touches dates, segment boundaries, or any other segment's own row. Never reprices: moving between two units of the *same* room type is not a new agreement - the segment's already-frozen nightly rates (`BookingSegmentNightlyRate`) are untouched either way, the same "same type, same price" guarantee `PUT /bookings/{id}/room-unit` already gives a never-relocated booking.
+         *     A guest in the house is treated as by `PUT /bookings/{id}/room-unit`: nights already slept stay in their room (the segment is split at today, `roomMoveNote`), a finished segment is a 400, and a guest past check-out is only given a room that is free tonight. A `CHECKED_OUT` or `CANCELLED` booking is a 409.
          */
         put: operations["assignBookingSegmentRoomUnit"];
         post?: never;
@@ -920,6 +945,9 @@ export interface paths {
          * Swap this segment's physical room with another segment's, atomically
          * @description Requires CASHIER or above. The operation a drag that drops one booking's bar onto another's needs: two sequential `PUT .../room-unit` calls cannot do this, because moving the first guest into the second guest's room fails the overlap check while the second guest's own segment is still sitting there. This does both moves in one SERIALIZABLE write, each side's availability checked against a world where neither move has happened yet - each segment's own dates must be free in the *other's* current room unit, excluding only these two named segments, not their whole parent bookings (a relocated booking's *other* segments elsewhere still conflict-check normally) and not excluding anyone else - a third segment genuinely occupying part of the target unit for an overlapping sub-range still blocks the swap, named in the 409 the same way an ordinary assignment names it.
          *     Same room type only, checked before any availability work: the two segments' own `roomId` must be equal, or this is a 400, not a 409. A cross-type swap would mean either repricing both segments retroactively at today's rate, or leaving one guest paying the other room type's already-agreed price - this API does neither silently, the same reasoning `BookingWriter`'s "Nightly price snapshots" section already gives for every other schedule-touching write. A same-type swap reprices nothing: each segment keeps its own already-frozen nightly rates, only `roomUnitId` moves.
+         *     Nights already slept stay where they were slept, on each side by itself: a guest in the house with nights behind and ahead is split at today (only the nights from today are exchanged, and only they have to be free), a guest due out today or past check-out has the whole last segment exchanged with a history line about the earlier nights, and a finished segment is a 400 "These nights have passed; use Relocate from a past date (manager)". `roomMoveNote` says whose earlier nights stayed.
+         *     Neither side's stay may be over: 409 when either booking is `CHECKED_OUT` or `CANCELLED`.
+         *     A swap never leaves two guests on one past night: where the side with no night ahead would take past nights into a room the other guest (or anybody else) has slept in, or keeps, on any of them, the swap is a 409 "Room X is taken by <name> on nights <guest> has already slept." with the same way on as `PUT /bookings/{id}/room-unit` gives. Two guests with no night ahead who slept the same nights are therefore not swapped either.
          *     Both segments must already have a physical room assigned - swapping with nothing isn't a swap, it's a single-sided assignment; use `PUT .../room-unit` for that. Two segments that are already in the *same* physical room are a 400 as well: exchanging a room with itself changes nothing and would only leave a "Swapped rooms" entry in both histories. Writes one audit entry under each booking's own id, naming the other guest, so each booking's own history shows the move.
          */
         post: operations["swapBookingSegmentRoomUnit"];
@@ -1033,9 +1061,33 @@ export interface paths {
          * Change a booking's dates and/or physical room in one operation
          * @description Requires CASHIER or above. One operation for what the booking calendar grid does with a mouse - extend/shorten a stay, move to a different room, or both at once - rather than three separate endpoints: dragging a reservation to a new row *and* new dates at the same time must not pass through an intermediate state where only one has changed. `totalPrice` is always recomputed server-side from `Room.basePrice`/`RatePlan` for the new dates, never accepted from the client. Re-validates availability with the same `Serializable` race-safety as `POST /bookings` / `PUT /bookings/{id}/room-unit`, correctly excluding the booking's own current reservation from the conflict check (so extending a stay is never blocked by the booking's own prior dates). See `POST /bookings/{id}/schedule/quote` to preview the new price/availability before calling this.
          *
+         *     A change that also changes the room of a guest in the house keeps nights already slept where they were slept: the segment is split at today and the new room starts there (`roomMoveNote`), so only the nights from today have to be free in it; `roomUnitId: null` is then a 400. A guest due out today or past check-out with no night left ahead has the whole segment changed, and the history says so (the room having to be free on those nights, as for `PUT /bookings/{id}/room-unit`); a finished segment is a 400. A later departure into nights other bookings hold in the room is answered by the quote with what can be done (`BookingScheduleQuote.blockers`).
+         *     The arrival date of a guest in the house is never moved past the first night they slept (see `PUT /bookings/{id}/room-unit` for which that is): 409 "These nights have been stayed and stay on the booking. To shorten the stay, change the departure or check out early.", and the quote answers the same. Moving the arrival to another date before today is back-entry, as creating a booking that starts in the past is: MANAGER or above (403 "Only a manager can move the arrival to a date in the past", the quote included). A departure changes as before, a stay already under way included.
          *     For a booking split across more than one room by `POST /bookings/{id}/relocate` (see `Booking.segments`), a single `checkIn`/`checkOut`/`roomUnitId` triple only has a well-defined meaning when it moves exactly one outer edge of the stay: `checkIn` alone (an earlier/later arrival, applied to the first segment) or `checkOut` alone (extending or shortening the stay, applied to the last segment - the most common front-desk request on an already-relocated booking), each without crossing into the segment next to it. Any other combination - both dates moving at once, or neither (a bare room change with no segment named to apply it to) - has no single segment this shape can address, and is rejected with 409: both-dates-moving in favor of `relocate`/`undo-relocation`, a bare room change in favor of `PUT /bookings/{id}/segments/{segmentId}/room-unit`, which names a segment explicitly instead of guessing one from a dateless request. A date that crosses into the neighboring segment is rejected with 400 instead - it is a genuinely invalid request, not a race or an ambiguity.
          */
         patch: operations["updateBookingSchedule"];
+        trace?: never;
+    };
+    "/bookings/{id}/schedule/rearrange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move the bookings not yet arrived out of an extension's way, then extend
+         * @description Requires CASHIER or above. For a schedule quote with `canRearrange: true`: in one `Serializable` transaction each booking in the way is moved to the proposed room of the same type, or left without a room, exactly as `steps` repeats them from `BookingScheduleQuote.blockers`, and then the stay is extended as by `PATCH /bookings/{id}/schedule`. The server works the plan out again: if it is no longer the one sent (somebody booked the room meanwhile, a guest checked in), nothing changes and the answer is 409. Every booking moved gets a history entry "Room changed to 104 / unassigned to extend <guest>'s stay". A booking of a guest who has arrived is never moved this way, and there is no overbooking: with no room left in the type the extension stays refused.
+         */
+        post: operations["rearrangeAndExtendBooking"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/bookings/{id}/schedule/quote": {
@@ -1117,7 +1169,7 @@ export interface paths {
         put?: never;
         /**
          * Reverse a relocation, merging two segments back into one
-         * @description Requires CASHIER or above. The inverse of `POST /bookings/{id}/relocate`: merges the two segments meeting at `splitDate` back into one, keeping the *earlier* segment's room - undoing a relocation means "this move didn't happen," so the room reverts to what covered that whole span before it. `splitDate` must be an existing boundary (some segment's `checkOut` equal to the next segment's `checkIn`) - not a no-op write: the earlier room's unit/type may no longer be free for the range it is about to re-absorb (something else may have booked it in the meantime, since the relocation made it look free), so this re-runs the same availability check `relocate` does, under the same `Serializable` isolation. Recorded in the audit log the same way `relocate` is.
+         * @description Requires CASHIER or above. The inverse of `POST /bookings/{id}/relocate`: merges the two segments meeting at `splitDate` back into one, keeping the *earlier* segment's room - undoing a relocation means "this move didn't happen," so the room reverts to what covered that whole span before it. `splitDate` must be an existing boundary (some segment's `checkOut` equal to the next segment's `checkIn`) - not a no-op write: the earlier room's unit/type may no longer be free for the range it is about to re-absorb (something else may have booked it in the meantime, since the relocation made it look free), so this re-runs the same availability check `relocate` does, under the same `Serializable` isolation. Recorded in the audit log the same way `relocate` is. A `splitDate` before today undoes a move that has already been lived in and is **MANAGER or above** (403 otherwise).
          */
         post: operations["undoBookingRelocation"];
         delete?: never;
@@ -1203,7 +1255,7 @@ export interface paths {
         put?: never;
         /**
          * Mark a guest as physically checked in
-         * @description Requires CASHIER or above. Only legal once a physical room is assigned (`booking.roomUnitId` - this is the moment a key is handed over) and while `occupancyStatus` is `EXPECTED` or `NO_SHOW` (a guest who no-showed can still turn up late and check in normally). A `CANCELLED` booking cannot be checked in, and neither can one before its `checkIn` date (the hotel's today) - both 409. A room that still has another guest checked into it - overstaying, or due out today and not checked out yet - is a 409 naming that guest (see `TodayBoardEntry.roomOccupant`). Checking into a `DIRTY` room is allowed, not blocked - see `CheckInResult.warning`. Recorded in the audit log.
+         * @description Requires CASHIER or above. Only legal once the part of the stay the guest sleeps in today has a physical room (this is the moment a key is handed over; a move planned for a later night may still have none - see `Booking.checkInRoomNeeded`) and while `occupancyStatus` is `EXPECTED` or `NO_SHOW` (a guest who no-showed can still turn up late and check in normally). A `CANCELLED` booking cannot be checked in, and neither can one before its `checkIn` date (the hotel's today) - both 409. A room that still has another guest checked into it - overstaying, or due out today and not checked out yet - is a 409 naming that guest (see `TodayBoardEntry.roomOccupant`). Checking into a `DIRTY` room is allowed, not blocked - see `CheckInResult.warning`. Recorded in the audit log.
          */
         post: operations["checkInBooking"];
         delete?: never;
@@ -1226,6 +1278,8 @@ export interface paths {
         /**
          * Mark a guest as checked out
          * @description Requires CASHIER or above. Only legal while `occupancyStatus` is `CHECKED_IN`. Sets the booking's current room `DIRTY` (`PATCH /room-units/{id}/housekeeping` is the way to mark it cleaned again) and reports any outstanding balance - see `CheckOutResult`. Recorded in the audit log.
+         *
+         *     A guest who leaves while still waiting for a new room (`Booking.pendingRoomMove`) has the nights slept since the move recorded in the room they stayed in, prices unchanged; nights from today on stay without a room.
          *
          *     An early checkout (before `checkOut`) can also shorten the stay to the day the guest actually left - see `CheckOutInput`, and `GET /bookings/{id}/check-out/preview` for what that would release and cost. Without a body (or with `shortenStay: false`) the dates and price are left exactly as they were.
          */
@@ -1446,6 +1500,54 @@ export interface paths {
         patch: operations["updateMenuItem"];
         trace?: never;
     };
+    "/menu/{id}/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set (or replace) a menu item's photo
+         * @description Requires role `MANAGER` or above. A menu item has at most one photo; the previous one, if any, is replaced and its file removed. Validated like room photos (`ImageUploadValidator`: type sniffed from the bytes - JPEG, PNG or WebP - 8 MB). Stored under `uploads/menu/{id}/{random}.{ext}` and served from `/uploads/**` (public - guests see it). `credit`, `license` and `sourceUrl` describe where a found photo comes from and are all optional: leave them out for the hotel's own photo (they are then cleared, not kept from the previous photo). Audited as `MENU_ITEM_UPDATED`.
+         */
+        post: operations["uploadMenuItemImage"];
+        /**
+         * Remove a menu item's photo
+         * @description Requires role `MANAGER` or above. Clears the photo and its credit fields and deletes the file (best effort). Removing a photo that is not there is a no-op that still answers 200.
+         */
+        delete: operations["deleteMenuItemImage"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/menu/{id}/image/from-url": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set a menu item's photo from a link
+         * @description Requires role `MANAGER` or above. The server downloads the image itself and stores it like an upload (never hotlinked). Because this makes the server fetch an address a person typed it is closed like the lighting SSRF guard: `https` only, the host must be on the fixed list in `app.menu-images.allowed-hosts`, every address it resolves to must be public, the request goes to the checked address, redirects are not followed, the whole exchange has a 10 s deadline and the body is capped at 8 MB. Failures are worded by us (400); what the remote server said is never copied into an answer.
+         */
+        post: operations["setMenuItemImageFromUrl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tables": {
         parameters: {
             query?: never;
@@ -1622,8 +1724,8 @@ export interface paths {
         /**
          * Swap this appointment's table with another appointment's, atomically
          * @description Requires CASHIER or above. Table only - `date`, `startTime`, `therapistUserId`, and `durationMinutes` are untouched on both sides, which is what makes this well-defined regardless of how long either treatment runs: a 30-minute treatment and a 90-minute one trade tables exactly the same way two 90-minute ones would, because nothing about "how long" or "when" ever moves. A full slot exchange (time included) only stays coherent between equal-length treatments, and isn't offered here - see `SwapSpaAppointmentTableInput`.
-         *     Both appointments must already be `BOOKED` - the same lifecycle boundary `PATCH /spa-appointments/{id}/schedule` already enforces.
-         *     Moves both rows in one native `UPDATE`, not two sequential saves: PostgreSQL checks a `NOT DEFERRABLE` exclusion constraint at the end of the *statement*, not per row and not per transaction, so a single statement that sets both `tableId` values at once is checked exactly once, against both rows' final state - never against the transient moment where one side has already moved into a table the other hasn't vacated yet, which is the trap two separate `UPDATE`s (even inside one transaction) would fall into. No deferred constraints, no migration to make `spa_appointment_no_table_overlap` `DEFERRABLE` - see `SpaAppointmentTableSwapConstraintTimingTests`, which exists specifically to fail loudly if a future Postgres/JDBC/Hibernate change ever makes that assumption false.
+         *     Both appointments must already be `BOOKED` - the same lifecycle boundary `PATCH /spa-appointments/{id}/schedule` already enforces - and on two different tables: two on one table are a 400 ("nothing to swap"), and nothing is written.
+         *     Both rows move in one transaction, with the two overlap constraints deferred for it (`DEFERRABLE`, V56) and checked before it ends, so the moment where one side has moved into a table the other hasn't left is not a conflict.
          */
         post: operations["swapSpaAppointmentTable"];
         delete?: never;
@@ -3552,6 +3654,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/uploads/menu/{itemId}/{filename}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: string;
+                filename: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Serve a menu item's photo
+         * @description Unauthenticated, like `getRoomImage`. Serves files written under `UPLOADS_ROOT/menu/{itemId}/` by `POST /menu/{id}/image`; the path shape matches `MenuItem.imagePath` exactly.
+         */
+        get: operations["getMenuImage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/shift-codes": {
         parameters: {
             query?: never;
@@ -3644,6 +3769,28 @@ export interface paths {
         patch: operations["updateShiftCodeDisplayColor"];
         trace?: never;
     };
+    "/shift-codes/{id}/requires-certificate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Say whether this code needs a medical certificate, in place
+         * @description Requires ADMIN: it is a setting of the codes, not work with sick leave. Same no-versioning pattern as `PATCH /shift-codes/{id}/kind`: `requiresCertificate` is a classification of what the code is, not an agreed term any `RosterEntry` depends on staying frozen, so this mutates the existing row. Only an `ABSENCE` code may carry it (400 otherwise).
+         */
+        patch: operations["updateShiftCodeRequiresCertificate"];
+        trace?: never;
+    };
     "/employee-patterns": {
         parameters: {
             query?: never;
@@ -3653,7 +3800,7 @@ export interface paths {
         };
         /**
          * List every employee's roster pattern
-         * @description Requires MANAGER or above. One row per employee who has a pattern set - an employee with none yet (just added, not set up) simply doesn't appear; `POST /roster/generate` only ever fills dates for employees who do.
+         * @description Requires ADMIN or the `HR` job function. One row per employee who has a pattern set - an employee with none yet (just added, not set up) simply doesn't appear; `POST /roster/generate` only ever fills dates for employees who do.
          */
         get: operations["listEmployeePatterns"];
         put?: never;
@@ -3676,7 +3823,7 @@ export interface paths {
         get?: never;
         /**
          * Set (or replace) one employee's roster pattern
-         * @description Requires MANAGER or above. Full replacement, not a partial update - matches this project's own convention wherever the caller has no reason not to send everything. `defaultShiftCodeId`, if given, must be an active code belonging to the same `staffArea` named in this same body.
+         * @description Requires ADMIN. Full replacement, not a partial update - matches this project's own convention wherever the caller has no reason not to send everything. `defaultShiftCodeId`, if given, must be an active code belonging to the same `staffArea` named in this same body, and not one with `requiresCertificate`: illness does not repeat by weekday (400 on `defaultShiftCodeId`).
          */
         put: operations["setEmployeePattern"];
         post?: never;
@@ -3715,7 +3862,7 @@ export interface paths {
         };
         /**
          * The whole roster grid for one month
-         * @description Requires MANAGER or above. `coverageWarnings` is computed here, not on the frontend - every `(staffArea, date)` whose `countsAsWorked` entries fall below that area's `StaffAreaCoverageRule.minimumWorking` (default 0, meaning no rule set yet, never warns). This is a warning, not a block: the roster this endpoint returns can already be under-covered, same "the software doesn't get to veto a fact about the world" reasoning `RoomUnitService#createBlock` already documents.
+         * @description Requires MANAGER or above, or the `HR` job function. `coverageWarnings` is computed here, not on the frontend - every `(staffArea, date)` whose `countsAsWorked` entries fall below that area's `StaffAreaCoverageRule.minimumWorking` (default 0, meaning no rule set yet, never warns). This is a warning, not a block: the roster this endpoint returns can already be under-covered, same "the software doesn't get to veto a fact about the world" reasoning `RoomUnitService#createBlock` already documents. For a manager without `HR` the response has no `coverageWarnings` and its entries no `certificateId` or `pendingShiftRequest*`. An entry whose code has `requiresCertificate` carries `certificateId` when a medical certificate covers that employee and date.
          */
         get: operations["getRosterMonth"];
         put?: never;
@@ -3757,7 +3904,7 @@ export interface paths {
         put?: never;
         /**
          * Seed a month's roster from every employee's pattern
-         * @description Requires MANAGER or above. For every employee with a pattern, fills every date in the named month with their `defaultShiftCodeId` except their own `weeklyDayOff` weekday - only where that date has no entry yet. Never overwrites an existing entry, which is what makes this safe to run again (after adding a new employee's pattern partway through setting up a month, for instance) without disturbing anything already hand-edited. Everything after this is the ordinary drag-editing surface - this is a starting draft, not a final schedule.
+         * @description Requires MANAGER or above. For every employee with a pattern, fills every date in the named month with their `defaultShiftCodeId` except their own `weeklyDayOff` weekday - only where that date has no entry yet. Never overwrites an existing entry, which is what makes this safe to run again (after adding a new employee's pattern partway through setting up a month, for instance) without disturbing anything already hand-edited. Everything after this is the ordinary drag-editing surface - this is a starting draft, not a final schedule. Sick leave is never generated: the days of a pattern whose default code needs a medical certificate (a pattern saved before that was refused) stay empty and are counted in `skippedSickLeave`.
          */
         post: operations["generateRosterMonth"];
         delete?: never;
@@ -3779,10 +3926,359 @@ export interface paths {
          * Fill a month by copying an earlier stretch of the roster
          * @description Requires MANAGER or above. The way to set up a month when nobody has an employee pattern (so `POST /roster/generate` has nothing to work from): copy what was actually rostered before. The source defaults to the whole previous month; `sourceFrom`/`sourceTo` narrow it to any range of at least 7 days.
          *     Copied by weekday, not by day of the month, because a roster is a weekly rhythm (a weekly day off has to stay on the same weekday). The source is cut to whole weeks - its first `7 x floor(days / 7)` days - and repeated to cover the target month: each target date takes the entry its own weekday had at the matching point of that cycle, i.e. `sourceFrom + ((target - sourceFrom) mod period)`. A blank source cell (a day off) stays blank.
-         *     Same safety rules as `/roster/generate`: an existing entry in the target month is never overwritten (re-running is harmless), an inactive employee is skipped, and a copied code is re-pointed to the version of that code in force on the target date (see `ShiftCode.effectiveFrom`) - a code with no such version is skipped and counted, never guessed. Notes and locks are not copied.
+         *     Same safety rules as `/roster/generate`: an existing entry in the target month is never overwritten (re-running is harmless), an inactive employee is skipped, and a copied code is re-pointed to the version of that code in force on the target date (see `ShiftCode.effectiveFrom`) - a code with no such version is skipped and counted, never guessed. Notes and locks are not copied, and neither is sick leave (a code with `requiresCertificate`), counted as `skippedSickLeave`.
          */
         post: operations["copyRosterMonth"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/roster/medical-leave": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record sick leave - make every day of a period a medical-certificate code
+         * @description Requires ADMIN or the `HR` job function. The one roster write the HR director has besides removing such an entry again. Every day from `fromDate` to `toDate` (inclusive, at most 90 days) becomes `shiftCodeId`, a code with `requiresCertificate`: a free day gets an entry; an entry with another code is removed and replaced, **a locked one too** (the history says the lock was overridden); a day already carrying that code is left alone. A waiting shift request on a replaced entry becomes `EXPIRED`. The employee gets the usual "your schedule changed" message. All or nothing.
+         *
+         *     With files, a `MedicalCertificate` for the same period is created in the same transaction. A note without a file is refused: it is kept with the certificate. Without files only the days are set; the certificate can be attached later.
+         */
+        post: operations["recordMedicalLeave"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payslips": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List payslips of a month or of one employee
+         * @description Requires ADMIN or the `HR` job function (a MANAGER without `HR` gets 403). At least one of `period` and `employeeUserId` is required (400 otherwise); with both, that employee's slips of that month. A month lists every slip of it, voided ones included, ordered by employee name; one employee's history is newest month first. Each row carries the server's `netIncome`.
+         */
+        get: operations["listPayslips"];
+        put?: never;
+        /**
+         * Start a payslip (a draft) for an employee and a month
+         * @description Requires ADMIN or `HR`. Creates a `DRAFT`. Snapshot fields: the employee's payroll profile where it has a value, else the most recent non-void payslip's, else the user record (name, the area's name as department). Amounts: if the profile has any standard amount, the lines take the profile's standard amounts and every other line starts at zero (a standard amount whose label the template no longer has is ignored); otherwise the previous non-void payslip's (a line is matched by side and label; a line the template has and that slip had not starts at zero), or zero with no slip. The response says where it came from in `prefilledFrom` (only on this response). The line labels are the current template's - a later change of the template never alters a slip. Nothing is read from the roster, attendance, certificates or pay rates. `period` may be at most one month after the hotel's current month; the past is open. A deactivated employee gets no new payslip (400). One live (not void) payslip per employee and month: a second is 409 naming the existing one. Audited `PAYSLIP_CREATED`.
+         */
+        post: operations["createPayslip"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payslips/prepare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create the month's drafts for everyone who had a payslip the month before or has a payroll profile
+         * @description Requires ADMIN or `HR`. For every active employee who has a non-void payslip in the previous month or a payroll profile with something in it, and none (live) in `period`, creates a draft prefilled as `POST /payslips` does. Never overwrites and is safe to repeat: a second call creates nothing. Same `period` limits as `POST /payslips`. One audit entry per draft created.
+         */
+        post: operations["preparePayslips"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payslips/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * One payslip, with its lines and the server's totals
+         * @description Requires ADMIN or `HR`. A void or issued slip is returned exactly as it was, whatever the template or the user record say now, and can be printed again identically at any time.
+         */
+        get: operations["getPayslip"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a draft
+         * @description Requires ADMIN or `HR`. `DRAFT` only - an issued slip is never deleted (void it), 409 otherwise. Audited `PAYSLIP_DELETED`.
+         */
+        delete: operations["deletePayslip"];
+        options?: never;
+        head?: never;
+        /**
+         * Save a draft - the snapshot fields and every line's amount
+         * @description Requires ADMIN or `HR`. `DRAFT` only (409 once issued or void). The whole content is sent each time: `lines` must name every line of the slip exactly once (400 on `lines` otherwise); a snapshot field left out is cleared (`employeeName` is required). Labels are not editable - the template is the place; a note is accepted only on a line whose template allowed one. Amounts are decimal strings, 0 to 9,999,999.99, at most two decimals; a bad one is a 400 on `lines` in the server's words. A save whose `netIncome` would be below zero is a 400 on `lines`. Totals are recomputed by the server and returned. Audited `PAYSLIP_UPDATED` naming the employee and month, never an amount.
+         */
+        patch: operations["updatePayslip"];
+        trace?: never;
+    };
+    "/payslips/{id}/issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Issue a draft - freeze it
+         * @description Requires ADMIN or `HR`. `DRAFT` -> `ISSUED` (409 otherwise): the slip can no longer be edited or deleted, only voided. The company texts (title, name, addresses) are copied from the current template at this moment, so what is issued is what is printed from then on. Audited `PAYSLIP_ISSUED`.
+         */
+        post: operations["issuePayslip"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payslips/{id}/void": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Void an issued payslip
+         * @description Requires ADMIN or `HR`. `ISSUED` -> `VOID` with a required reason (a draft is deleted instead; 409). The slip stays on record, printed with a VOID mark, and a new draft can be started for that month. Audited `PAYSLIP_VOIDED` with the reason.
+         */
+        post: operations["voidPayslip"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payslips/{id}/correct": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Void an issued payslip and start its replacement, in one transaction
+         * @description Requires ADMIN or `HR`. What "Correct" does on the screen: `ISSUED` -> `VOID` (reason required, as for `/void`) and a new `DRAFT` for the same employee and month prefilled from the voided slip itself (its snapshot fields, labels, notes and amounts - not the template's), with the company texts of the current template. Either both happen or neither. Audited `PAYSLIP_VOIDED` and `PAYSLIP_CREATED`.
+         */
+        post: operations["correctPayslip"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payslips/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every employee's payroll profile (empty where none), with the template's lines
+         * @description Requires ADMIN or `HR`. The "Employees" tab: every active employee, with their payroll profile or an empty one (`hasProfile: false`), plus deactivated employees who have a profile (`active: false`), ordered by name. The two label lists are the payslip template's current lines - `GET /settings/payslip` is ADMIN-only, so HR gets them here. A profile holds the details that do not change from one payslip to the next and the standard amounts of template lines; see `PUT /payslips/profiles/{employeeUserId}`.
+         */
+        get: operations["listPayslipProfiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payslips/profiles/{employeeUserId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                employeeUserId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Save an employee's payroll profile (the whole profile)
+         * @description Requires ADMIN or `HR`. Replaces the profile of this employee: the text fields (blank = not set) and the standard amounts (a line with a blank amount is simply not a standard amount). Created on the first save, updated in place afterwards - it is a fact about the person; the history is the audit log and the issued slips. Amounts are decimal strings 0 to 9,999,999.99 with at most two decimals, checked by the service so a refusal is in words on `standardLines`; the same side and label twice is a 400. A label the template no longer has may stay (it is ignored when a slip is made and `inTemplate` says so). Slips already made (draft, issued or void) are never touched. An unchanged save writes and audits nothing; otherwise one `PAYSLIP_PROFILE_UPDATED` entry naming the employee and which fields changed - never an amount or a text.
+         */
+        put: operations["updatePayslipProfile"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payslips/{id}/save-as-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Keep this slip's permanent details and the marked lines' amounts on the employee
+         * @description Requires ADMIN or `HR`. Copies the slip's name (as `displayName`), department, position, join date and code name into the employee's payroll profile, and sets the standard amount of each line in `fixedLines` (side + label) to that line's amount on this slip. A line of this slip that is not listed is no longer a standard amount. Standard amounts for labels this slip does not have are left alone. Works on a draft or an issued slip, not a void one (409); the slip itself is never changed. 400 on `fixedLines` for a line the slip does not have or one named twice. Audited like `PUT /payslips/profiles/{employeeUserId}`.
+         */
+        post: operations["savePayslipAsProfile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/settings/payslip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the payslip template
+         * @description Requires role `ADMIN`, like every `/settings/*` route. The template a NEW payslip copies: the printed texts and the two ordered label lists. An existing slip never changes with it.
+         */
+        get: operations["getPayslipSettings"];
+        /**
+         * Change the payslip template
+         * @description Requires role `ADMIN`. Replaces the texts and both label lists (1 to 20 lines a side, labels 1 to 60 characters, order = array order). Audited `PAYSLIP_SETTINGS_UPDATED` naming what changed (texts and labels as a count of changes, not their content); an unchanged PUT writes and audits nothing.
+         */
+        put: operations["updatePayslipSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/medical-certificates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List certificates
+         * @description Requires ADMIN or the `HR` job function. `from`/`to` select the certificates whose period overlaps that range (either may be omitted). Newest first. No file content. **A caller who is neither `HR` nor ADMIN gets no `note` and no `files`** - a note and a file name can carry a diagnosis - only who the certificate is for, its dates, who uploaded it and when, and `fileCount`. Both properties are left out of the response, not sent as null.
+         */
+        get: operations["listMedicalCertificates"];
+        put?: never;
+        /**
+         * Upload a certificate for a period
+         * @description `HR` job function or ADMIN (a manager without `HR` gets 403). Changes no roster day. 1-5 files, PDF, JPEG or PNG decided by their content, 10 MB each. A deactivated employee's certificate can still be filed.
+         */
+        post: operations["createMedicalCertificate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/medical-certificates/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a certificate and its files
+         * @description ADMIN only - certificates are kept; this removes a mistaken upload. The files are removed from disk; the audit log keeps that the certificate existed. Roster days are not touched.
+         */
+        delete: operations["deleteMedicalCertificate"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a certificate's period or note
+         * @description `HR` job function or ADMIN. Changes no roster day. An omitted field is kept; `note: null` clears it.
+         */
+        patch: operations["updateMedicalCertificate"];
+        trace?: never;
+    };
+    "/medical-certificates/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add files to a certificate
+         * @description `HR` job function or ADMIN. 1-5 files per upload, the same rules as when it was created.
+         */
+        post: operations["addMedicalCertificateFiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/medical-certificates/{id}/files/{fileId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                fileId: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Download one file of a certificate
+         * @description `HR` job function or ADMIN (a manager without `HR` gets 403). Sent as an attachment under its original name, with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Every download is written to the audit log. Never served under `/uploads/**`.
+         */
+        get: operations["downloadMedicalCertificateFile"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete one file of a certificate
+         * @description ADMIN only. The only file of a certificate cannot be deleted by itself (409): delete the certificate.
+         */
+        delete: operations["deleteMedicalCertificateFile"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3822,7 +4318,7 @@ export interface paths {
         post?: never;
         /**
          * Remove an entry (turn the day back into a day off)
-         * @description Requires MANAGER or above. Refused on a `locked` entry - unlock it first.
+         * @description Requires MANAGER or above for an ordinary entry. An entry whose code has `requiresCertificate` (a sick day) is removed by ADMIN or the `HR` job function only (403 for anyone else); the `HR` job function below MANAGER may remove nothing else. Refused on a `locked` entry - unlock it first. A medical certificate covering the day is not touched.
          */
         delete: operations["deleteRosterEntry"];
         options?: never;
@@ -3927,7 +4423,7 @@ export interface paths {
         };
         /**
          * List every area's minimum-staffing rule
-         * @description Requires MANAGER or above. An area with no rule set simply doesn't appear - treated as no minimum (never warns).
+         * @description Requires ADMIN or the `HR` job function. An area with no rule set simply doesn't appear - treated as no minimum (never warns).
          */
         get: operations["listStaffAreaCoverageRules"];
         put?: never;
@@ -3950,7 +4446,7 @@ export interface paths {
         get?: never;
         /**
          * Set one area's minimum-staffing rule
-         * @description Requires MANAGER or above.
+         * @description Requires ADMIN.
          */
         put: operations["setStaffAreaCoverageRule"];
         post?: never;
@@ -3969,14 +4465,14 @@ export interface paths {
         };
         /**
          * List raw attendance punches
-         * @description Requires MANAGER or above. The raw stream, not paired sessions - see `AttendancePunch`'s own description for why a split shift's four punches need no special handling here.
+         * @description Requires ADMIN or the `HR` job function. The raw stream, not paired sessions - see `AttendancePunch`'s own description for why a split shift's four punches need no special handling here.
          *     Punches are never deleted or edited; a correction (`PUT /attendance/day`) *voids* the old ones and records new ones. By default only the live (non-voided) punches are returned - what every report counts. With `includeVoided=true` the voided ones come back too, each carrying who voided it, when and why, so the history of a day can be shown.
          */
         get: operations["listAttendancePunches"];
         put?: never;
         /**
          * Record a punch by hand
-         * @description Requires MANAGER or above in v1 - an employee punching themselves on a shared device needs the same identity-confirmation decision the phone POS already makes for money actions, deliberately not decided here (see this module's own proposal). `source` is always `MANUAL` from this endpoint; a future scanner integration writes the same table with `source=SCANNER` and no separate write path.
+         * @description Requires ADMIN in v1 - an employee punching themselves on a shared device needs the same identity-confirmation decision the phone POS already makes for money actions, deliberately not decided here (see this module's own proposal). `source` is always `MANUAL` from this endpoint; a future scanner integration writes the same table with `source=SCANNER` and no separate write path.
          *     Also the mechanism behind closing an "incomplete" day (an odd punch count) - there is no separate correction endpoint, a correction is just another punch recorded here, with a note explaining it, and `ATTENDANCE_PUNCH_CORRECTED` used instead of `ATTENDANCE_PUNCH_RECORDED` for its own audit entry when `note` is given alongside a punch that resolves a day that was previously incomplete.
          */
         post: operations["recordAttendancePunch"];
@@ -3996,7 +4492,7 @@ export interface paths {
         get?: never;
         /**
          * Replace one employee's punches for one day, keeping the old ones as history
-         * @description Requires MANAGER or above. The one way to fix a day: change a time, add or drop a punch, clear the day, or roll it back to an earlier version (send that version's times again). `times` is the complete list of the day's punches in the hotel's own zone (`HH:mm`, strictly increasing); directions are not sent - they alternate `IN`, `OUT`, `IN`, ... in time order, the same positional rule every report pairs by. An empty list clears the day.
+         * @description Requires ADMIN. The one way to fix a day: change a time, add or drop a punch, clear the day, or roll it back to an earlier version (send that version's times again). `times` is the complete list of the day's punches in the hotel's own zone (`HH:mm`, strictly increasing); directions are not sent - they alternate `IN`, `OUT`, `IN`, ... in time order, the same positional rule every report pairs by. An empty list clears the day.
          *     Nothing is deleted or edited in place, so the correction can't be used to hide anything: every live punch of that day is *voided* (it stays in the table, flagged with who voided it, when, and the `reason`) and the new times are recorded as `MANUAL` punches carrying the same `reason` and a shared `correctionId`. A scanner punch voided this way is never re-ingested by the next poll. Voided punches count in no report, summary or today board. A time later than now is refused, like `POST /attendance`. `reason` is required. Sending the times the day already has is a 400 rather than an empty correction. Audited as `ATTENDANCE_DAY_CORRECTED`, with the before and after times and the reason.
          */
         put: operations["correctAttendanceDay"];
@@ -4016,7 +4512,7 @@ export interface paths {
         };
         /**
          * Planned vs. actual, one employee, one month
-         * @description Requires MANAGER or above - same visibility floor as pay, since this is the data pay depends on. One entry per day: the planned shift (if any - `OP` and a day off both carry no planned interval, distinguished by whether a `RosterEntry` exists at all, and `OP`'s own zero-interval shape means this never shows a fabricated zero planned. A day with an odd number of punches is `incomplete`, closed only by another punch recorded through `POST /attendance` with an explanatory note.
+         * @description Requires ADMIN or the `HR` job function - same visibility floor as pay, since this is the data pay depends on. One entry per day: the planned shift (if any - `OP` and a day off both carry no planned interval, distinguished by whether a `RosterEntry` exists at all, and `OP`'s own zero-interval shape means this never shows a fabricated zero planned. A day with an odd number of punches is `incomplete`, closed only by another punch recorded through `POST /attendance` with an explanatory note.
          */
         get: operations["getAttendanceSummary"];
         put?: never;
@@ -4036,7 +4532,7 @@ export interface paths {
         };
         /**
          * Who's on shift right now
-         * @description Requires MANAGER or above, same floor as the rest of attendance. One row per employee with a `countsAsWorked` `RosterEntry` for today - see `TodayShiftStatus`'s own description for exactly who that excludes. Meant to be polled (there is no push mechanism here): every value is computed fresh from this instant's `Clock`, today's `RosterEntry`/`ShiftCode`, and today's `AttendancePunch` rows - never cached between requests.
+         * @description Requires ADMIN or the `HR` job function, same floor as the rest of attendance. One row per employee with a `countsAsWorked` `RosterEntry` for today - see `TodayShiftStatus`'s own description for exactly who that excludes. Meant to be polled (there is no push mechanism here): every value is computed fresh from this instant's `Clock`, today's `RosterEntry`/`ShiftCode`, and today's `AttendancePunch` rows - never cached between requests.
          */
         get: operations["getTodayShiftBoard"];
         put?: never;
@@ -4056,7 +4552,7 @@ export interface paths {
         };
         /**
          * What time the server currently thinks it is
-         * @description Requires MANAGER or above, same floor as the rest of attendance. A diagnostic read of the app's own injected `Clock` bean (`ClockConfig`) - not a fresh `Instant.now()`/ `LocalDateTime.now()` - so this can never disagree with what "today"/"now" actually resolves to for attendance and roster. Exists so a clock/timezone drift (the server computing "today" in the wrong zone) is visible at a glance instead of only showing up as a subtly wrong attendance status.
+         * @description Requires ADMIN, same floor as the rest of attendance. A diagnostic read of the app's own injected `Clock` bean (`ClockConfig`) - not a fresh `Instant.now()`/ `LocalDateTime.now()` - so this can never disagree with what "today"/"now" actually resolves to for attendance and roster. Exists so a clock/timezone drift (the server computing "today" in the wrong zone) is visible at a glance instead of only showing up as a subtly wrong attendance status.
          */
         get: operations["getServerTime"];
         put?: never;
@@ -4076,13 +4572,13 @@ export interface paths {
         };
         /**
          * List fingerprint terminals
-         * @description Requires MANAGER or above. Every registered device, active or not.
+         * @description Requires ADMIN. Every registered device, active or not.
          */
         get: operations["listAttendanceDevices"];
         put?: never;
         /**
          * Register a fingerprint terminal
-         * @description Requires MANAGER or above. `serial` must be unique - registering the same physical device twice is rejected with 409.
+         * @description Requires ADMIN. `serial` must be unique - registering the same physical device twice is rejected with 409.
          */
         post: operations["createAttendanceDevice"];
         delete?: never;
@@ -4105,14 +4601,14 @@ export interface paths {
         post?: never;
         /**
          * Delete a fingerprint terminal
-         * @description Requires MANAGER or above. A device that has ever produced a punch (has `AttendancePunch` rows) can't be deleted - deactivate it (`active=false`) instead, the same convention as `DELETE /printers/{id}`.
+         * @description Requires ADMIN. A device that has ever produced a punch (has `AttendancePunch` rows) can't be deleted - deactivate it (`active=false`) instead, the same convention as `DELETE /printers/{id}`.
          */
         delete: operations["deleteAttendanceDevice"];
         options?: never;
         head?: never;
         /**
          * Update a fingerprint terminal
-         * @description Requires MANAGER or above. Full replacement of all `AttendanceDeviceInput` fields - no partial update, same convention as `PrinterInput`.
+         * @description Requires ADMIN. Full replacement of all `AttendanceDeviceInput` fields - no partial update, same convention as `PrinterInput`.
          */
         patch: operations["updateAttendanceDevice"];
         trace?: never;
@@ -4130,7 +4626,7 @@ export interface paths {
         put?: never;
         /**
          * Force a full re-read of one device's attendance log
-         * @description Requires MANAGER or above. Every poll after a device's first is windowed (see `AttendanceDevice.lastSeenAt`'s own description) - this forces a full read instead, regardless of any existing watermark, for the one case a window can't recover from on its own: a device whose clock jumped far enough backward (most plausibly a factory reset) that new records now fall before the last watermark rather than after it. Attempts the read immediately (bounded by a short socket timeout) and returns the device either way - `lastSeenAt` moving to just now means it worked, an unchanged `lastSeenAt` means it didn't, the same "attempt now, report what actually happened" shape as `POST /printers/{id}/test`.
+         * @description Requires ADMIN. Every poll after a device's first is windowed (see `AttendanceDevice.lastSeenAt`'s own description) - this forces a full read instead, regardless of any existing watermark, for the one case a window can't recover from on its own: a device whose clock jumped far enough backward (most plausibly a factory reset) that new records now fall before the last watermark rather than after it. Attempts the read immediately (bounded by a short socket timeout) and returns the device either way - `lastSeenAt` moving to just now means it worked, an unchanged `lastSeenAt` means it didn't, the same "attempt now, report what actually happened" shape as `POST /printers/{id}/test`.
          */
         post: operations["resyncAttendanceDevice"];
         delete?: never;
@@ -4148,13 +4644,13 @@ export interface paths {
         };
         /**
          * List one employee's daily-rate history
-         * @description Requires MANAGER or above.
+         * @description Requires ADMIN or the `HR` job function.
          */
         get: operations["listEmployeePayRates"];
         put?: never;
         /**
          * Set a new daily rate, effective from a given date
-         * @description Requires MANAGER or above. Never edits an existing rate - a raise creates a new versioned row, so a month straddling the change (a rise partway through, say, August) computes each day's pay from whichever rate was actually in effect that day. Same "agreed terms are frozen" shape as `ShiftCode` and `BookingSegmentNightlyRate`.
+         * @description Requires ADMIN. Never edits an existing rate - a raise creates a new versioned row, so a month straddling the change (a rise partway through, say, August) computes each day's pay from whichever rate was actually in effect that day. Same "agreed terms are frozen" shape as `ShiftCode` and `BookingSegmentNightlyRate`.
          */
         post: operations["createEmployeePayRate"];
         delete?: never;
@@ -4172,7 +4668,7 @@ export interface paths {
         };
         /**
          * Export a month's assigned vs. actual worked days and hours, as an Excel workbook
-         * @description Requires MANAGER or above, the same floor as the rest of the roster module's write/export surface. Lists the same people as `GET /roster/export` for the same month: every active employee, plus anyone - deactivated or not - with a roster entry or a real `AttendancePunch` that month (a punch with no matching entry is exactly the kind of anomaly this export exists to surface, not drop). Two sheets. "Summary": one row per such employee (zeros for someone who neither was scheduled nor punched) - Days assigned/Hours assigned are the plan (`OP` counts as a day with no fixed hours, `PH` doesn't count at all, same as before this export reported real attendance); Days present/Hours worked are real punches, paired consecutive IN/OUT per day the same way `GET /attendance/summary` does; Incomplete days counts days that month with an odd punch count. "Arrivals & departures": an employee x day matrix for the month - each cell is that day's punches as IN-OUT pairs (`07:01-16:05`, several pairs on separate lines, `IN-?` for an unpaired punch, a trailing `*` on a manually entered time) - the same positional pairing Summary's totals are computed from. "Late & anomalies" is sorted by date, then employee, and never reports a scheduled day as MISSED until that day is over, nor today's lone punch as INCOMPLETE (that person is still in the house); the Summary's incomplete count follows the same rule. No money: the hotel's accountant keeps pay calculation off-system (everyone is currently on a monthly salary held in a sheet this system has never seen, and there are no part-timers), so this export reports only the underlying facts and leaves the arithmetic where it already lives.
+         * @description Requires ADMIN or the `HR` job function, the same floor as the rest of the roster module's write/export surface. Lists the same people as `GET /roster/export` for the same month: every active employee, plus anyone - deactivated or not - with a roster entry or a real `AttendancePunch` that month (a punch with no matching entry is exactly the kind of anomaly this export exists to surface, not drop). Two sheets. "Summary": one row per such employee (zeros for someone who neither was scheduled nor punched) - Days assigned/Hours assigned are the plan (`OP` counts as a day with no fixed hours, `PH` doesn't count at all, same as before this export reported real attendance); Days present/Hours worked are real punches, paired consecutive IN/OUT per day the same way `GET /attendance/summary` does; Incomplete days counts days that month with an odd punch count. "Arrivals & departures": an employee x day matrix for the month - each cell is that day's punches as IN-OUT pairs (`07:01-16:05`, several pairs on separate lines, `IN-?` for an unpaired punch, a trailing `*` on a manually entered time) - the same positional pairing Summary's totals are computed from. "Late & anomalies" is sorted by date, then employee, and never reports a scheduled day as MISSED until that day is over, nor today's lone punch as INCOMPLETE (that person is still in the house); the Summary's incomplete count follows the same rule. No money: the hotel's accountant keeps pay calculation off-system (everyone is currently on a monthly salary held in a sheet this system has never seen, and there are no part-timers), so this export reports only the underlying facts and leaves the arithmetic where it already lives.
          */
         get: operations["exportRosterActuals"];
         put?: never;
@@ -4274,7 +4770,7 @@ export interface paths {
         put?: never;
         /**
          * Write a previously-previewed Excel schedule import
-         * @description Requires ADMIN. Re-reads the same file `importId` refers to and re-resolves it fresh against whatever is mapped by now - never trusts that a client-side "canCommit" from an earlier preview still holds. Refuses (400) if anything is still unresolved. An entry whose date already has one for that employee is skipped, never overwritten - see `RosterImportCollision`'s own description. Exactly one audit entry is written for the whole import, naming the month and the counts in `RosterImportResult`.
+         * @description Requires ADMIN. Re-reads the same file `importId` refers to and re-resolves it fresh against whatever is mapped by now - never trusts that a client-side "canCommit" from an earlier preview still holds. Refuses (400) if anything is still unresolved. An entry whose date already has one for that employee is skipped, never overwritten - see `RosterImportCollision`'s own description - unless the preview was made with `replaceMonth`, in which case the month is replaced as `RosterImportPreview.replaceMonth` describes, deletions and creations in one transaction (a failure leaves nothing removed). Exactly one audit entry is written for the whole import, naming the month and the counts in `RosterImportResult`.
          */
         post: operations["commitRosterImport"];
         delete?: never;
@@ -4351,7 +4847,11 @@ export interface paths {
          *       `adults`/`children`. Guest name and channel are not updated. A room type that differs
          *       from the one originally booked is rejected with 409 (there's no path that changes a
          *       whole stay's room type - staff have to handle it). A booking cancelled in this system is
-         *       never reinstated by an import (`SKIPPED`).
+         *       never reinstated by an import (`SKIPPED`). A guest moved here by a move that kept the price
+         *       (a free upgrade, another room of the type) still takes the new total, spread over the
+         *       whole stay; when the price changed with the move (a move at the new rate, or a reprice), the
+         *       total is only reported in `warnings` and left for a person. An arrival date past the first
+         *       night a guest in the house has slept changes nothing (`SKIPPED`).
          *     - `CANCELLED`, reference seen before: cancels the booking through the same path as a
          *       staff cancellation (`PATCH /bookings/{id}/status`), with the same effects - the room is
          *       released, and a `PAID` booking's settlement is reversed in the ledger.
@@ -4894,7 +5394,7 @@ export interface paths {
         };
         /**
          * List employees' requests to move or remove a shift
-         * @description Requires MANAGER or above, or the `HR` job function (a read: only `HR` holders and `ADMIN` may decide, see `POST /shift-change-requests/{id}/decision`). Newest first, at most 200. `from` and `to` filter on the date of the shift the request is about (hotel dates, both ends inclusive). Each row carries the snapshot taken when it was filed, so it still reads correctly after the roster entry changed, and `coverage` - how many people of the employee's department would still work on the day(s) concerned against the department's minimum. Coverage below the minimum is information for the decider, never a block.
+         * @description Requires ADMIN or the `HR` job function (a read: only `HR` holders and `ADMIN` may decide, see `POST /shift-change-requests/{id}/decision`). Newest first, at most 200. `from` and `to` filter on the date of the shift the request is about (hotel dates, both ends inclusive). Each row carries the snapshot taken when it was filed, so it still reads correctly after the roster entry changed, and `coverage` - how many people of the employee's department would still work on the day(s) concerned against the department's minimum. Coverage below the minimum is information for the decider, never a block.
          */
         get: operations["listShiftChangeRequests"];
         put?: never;
@@ -4914,7 +5414,7 @@ export interface paths {
         };
         /**
          * Who decides shift requests right now
-         * @description Requires MANAGER or above, or the `HR` job function. The active `HR` holder (at most one), whether they are on leave today, whether `ADMIN` is the fallback (setting `fallbackToAdmin`) and who therefore decides today. `callerMayDecide` is the answer for the caller, so a screen can show or hide the Approve / Reject buttons without guessing.
+         * @description Requires ADMIN or the `HR` job function. The active `HR` holder (at most one), whether they are on leave today, whether `ADMIN` is the fallback (setting `fallbackToAdmin`) and who therefore decides today. `callerMayDecide` is the answer for the caller, so a screen can show or hide the Approve / Reject buttons without guessing.
          */
         get: operations["getShiftRequestDeciders"];
         put?: never;
@@ -5094,7 +5594,7 @@ export interface paths {
         };
         /**
          * What was sent to whom, and whether it arrived
-         * @description Requires MANAGER or above. Newest first. `from` / `to` are hotel (Asia/Bangkok) days, both inclusive. `deliveryStatus` `NO_CHANNEL` means the recipient had no linked chat when the message was raised. At most `limit` rows (default 200, at most 500).
+         * @description Requires ADMIN. Newest first. `from` / `to` are hotel (Asia/Bangkok) days, both inclusive. `deliveryStatus` `NO_CHANNEL` means the recipient had no linked chat when the message was raised. At most `limit` rows (default 200, at most 500).
          */
         get: operations["listNotificationLog"];
         put?: never;
@@ -5267,7 +5767,7 @@ export interface components {
          */
         Role: "ADMIN" | "MANAGER" | "CASHIER" | "WAITER";
         /**
-         * @description A second, independent authorization axis alongside `Role` — a sideways job, not a step on the ADMIN > MANAGER > CASHIER > WAITER ladder. A function grants access to specific endpoints on its own, without granting anything else and without being expressed as a role comparison; it never appears in the RoleHierarchy bean. `User.functions` is a set (zero or more, no duplicates) — see that schema. `THERAPIST` marks a staff account as a spa therapist for `SpaAppointment.therapistUserId` - an ordinary staff account like any other (the same account shape shifts/hours will use), not a separate person record; one whose holder never signs in costs nothing beyond the row itself. No endpoint is gated on this function in v1 (there is no therapist self-service screen yet - reception is the only surface), so it exists purely as a tag on who counts as a bookable therapist. `HR` marks the HR director, who decides employees' requests to move or remove a shift (`/shift-change-requests`) - in the staff Telegram bot or on the admin screen - and may *read* the month's roster and the attendance summary (`GET /roster`, `GET /roster/employees`, `GET /attendance/summary`) to decide on real data; every write to the roster stays MANAGER+. **At most one active user holds `HR`**: giving it to a second active user (or reactivating a deactivated holder while another holds it) is a 409 naming the current holder. While nobody holds it, or the holder is on leave (`PUT /shift-change-requests/hr-vacation`), the administrators decide, if `StaffBotSettings.fallbackToAdmin` is on.
+         * @description A second, independent authorization axis alongside `Role` — a sideways job, not a step on the ADMIN > MANAGER > CASHIER > WAITER ladder. A function grants access to specific endpoints on its own, without granting anything else and without being expressed as a role comparison; it never appears in the RoleHierarchy bean. `User.functions` is a set (zero or more, no duplicates) — see that schema. `THERAPIST` marks a staff account as a spa therapist for `SpaAppointment.therapistUserId` - an ordinary staff account like any other (the same account shape shifts/hours will use), not a separate person record; one whose holder never signs in costs nothing beyond the row itself. No endpoint is gated on this function in v1 (there is no therapist self-service screen yet - reception is the only surface), so it exists purely as a tag on who counts as a bookable therapist. `HR` marks the HR director, who decides employees' requests to move or remove a shift (`/shift-change-requests`) - in the staff Telegram bot or on the admin screen - and may *read* the month's roster, attendance, patterns, coverage and pay rates, and handle sick leave and medical certificates. Those are open to `ADMIN` and `HR` only - a MANAGER without `HR` sees none of them. Ordinary writes to the roster stay MANAGER+. **At most one active user holds `HR`**: giving it to a second active user (or reactivating a deactivated holder while another holds it) is a 409 naming the current holder. While nobody holds it, or the holder is on leave (`PUT /shift-change-requests/hr-vacation`), the administrators decide, if `StaffBotSettings.fallbackToAdmin` is on.
          * @enum {string}
          */
         JobFunction: "ENGINEER" | "HOUSEKEEPER" | "THERAPIST" | "HR";
@@ -5485,6 +5985,7 @@ export interface components {
         };
         /** @description One row of `GET /bookings/today`. Whether a room still needs assigning (`booking.roomUnitId`) or cleaning (`booking.roomUnit.housekeepingStatus`) is already on the embedded `Booking` - this only adds what isn't: the folio balance, which needs its own payment lookup per booking. */
         TodayBoardEntry: {
+            pendingRoomMove?: components["schemas"]["PendingRoomMove"];
             booking: components["schemas"]["Booking"];
             /** @description Decimal(10,2) rendered as a string. Same meaning as `CheckOutResult.outstandingBalance`. */
             outstandingBalance: string;
@@ -5495,9 +5996,63 @@ export interface components {
             /** @description How many days past `checkOut` a still-`CHECKED_IN` guest is (`0` when not overdue). The one rule for this lives in `OverstayRule` - an overdue guest is still in the house and still occupies their room tonight, on every screen. Same figure the night audit's missed departures show. */
             overdueDays?: number;
             roomOccupant?: components["schemas"]["TodayBoardRoomOccupant"];
+            roomStillHeld?: components["schemas"]["RoomStillHeld"];
+        };
+        /** @description Present on the guest a planned room move has put into a room that a guest who came before is still checked into although they should have left it (see `RoomStillHeldState`). The move takes effect by date, so nothing refuses it; this is the warning. The way out is to deal with that guest (check them out, extend their stay or pick their new room), or to move this one; it goes with either. Set on a `TodayBoard` entry, on `GET /bookings/{id}` and on the property map's current booking (a tile with both guests shows this one); absent otherwise. */
+        RoomStillHeld: {
+            /** @description The booking of the guest still in the room. */
+            bookingId: string;
+            guestName: string;
+            state: components["schemas"]["RoomStillHeldState"];
+            /** @description The line to show, e.g. "Room 101 is still held by Ann (past check-out)". */
+            reason: string;
+        };
+        /**
+         * @description Why the earlier guest is still in the room, the first that applies: `PAST_CHECK_OUT` (checked in after `checkOut`), `AWAITING_ROOM` (their own move took effect with no new room picked, see `PendingRoomMove`), `DUE_OUT_TODAY` (leaving today, not checked out yet).
+         * @enum {string}
+         */
+        RoomStillHeldState: "PAST_CHECK_OUT" | "AWAITING_ROOM" | "DUE_OUT_TODAY";
+        /** @description Present for a guest in the house whose part of the stay holding today has no physical room - a move that took effect with none picked, or a room taken off by hand. They are still in the earlier room (`stayingInRoom`): occupied on every screen, closed to other check-ins, not marked dirty. Pick the room with `PUT /bookings/{id}/segments/{segmentId}/room-unit`. Absent otherwise. */
+        PendingRoomMove: {
+            /** @description The segment that needs the room. */
+            segmentId: string;
+            /** @description That segment's room type. */
+            roomId: string;
+            roomName: string;
+            /** @description The segment's first night - the day of the move. */
+            checkIn: string;
+            /** @description The segment's departure day (not a night of it). */
+            checkOut: string;
+            /** @description The line to show, e.g. "Moving today — choose the new room". */
+            reason: string;
+            /** @description Label of the room the guest is still in; absent when there is none. */
+            stayingInRoom?: string;
+        };
+        /** @description Present when a booking could be checked in today but the part of the stay holding tonight has no physical room (not cancelled, `EXPECTED` or `NO_SHOW`, the hotel date within `checkIn`..`checkOut`). Assign one with `PUT /bookings/{id}/segments/{segmentId}/room-unit`; `reason` is `POST /bookings/{id}/check-in`'s 400. Rooms of later segments are not asked for. Absent otherwise. */
+        CheckInRoomNeeded: {
+            /** @description The segment that needs the room. */
+            segmentId: string;
+            /** @description That segment's room type. */
+            roomId: string;
+            roomName: string;
+            /** @description The night a check-in today is for - today, or on the departure day the night before. */
+            night: string;
+            /** @description The segment's first night. */
+            checkIn: string;
+            /** @description The segment's departure day (not a night of it). */
+            checkOut: string;
+            reason: string;
+        };
+        /** @description A guest due to arrive today whom no room tile can show, because tonight has no room assigned. */
+        PropertyMapArrivalWithoutRoom: {
+            bookingId: string;
+            guestName: string;
+            roomNeeded: components["schemas"]["CheckInRoomNeeded"];
         };
         /** @description Another guest still checked into the room an arrival would check into: `POST /bookings/{id}/check-in` answers 409 until that guest is checked out or the arrival is moved to another room. Set on a `TodayBoard.arrivingToday` entry and on `GET /bookings/{id}` (`Booking.roomOccupant`); absent or null otherwise. */
         TodayBoardRoomOccupant: {
+            /** @description True when this guest is in the room only because their new one is not picked yet (see `PendingRoomMove`): the way out is to pick it, not to check them out. */
+            awaitingRoom?: boolean;
             /** @description The booking of the guest in the room. */
             bookingId: string;
             guestName: string;
@@ -5506,10 +6061,30 @@ export interface components {
         };
         /** @description Response of `GET /bookings/today` - the front desk's daily working set, in the three groups reception actually thinks in. `arrivingToday` (`checkIn` = today, `occupancyStatus` = `EXPECTED`), `departingToday` (`checkOut` on or before today, `occupancyStatus` = `CHECKED_IN` - an overdue guest who should have left on an earlier day is still due out, see `TodayBoardEntry.overdueDays`), or `inHouse` (`occupancyStatus` = `CHECKED_IN`, regardless of date - a guest mid-stay, not just one departing today; `departingToday` is a subset by date, not a separate population). A booking marked `NO_SHOW` or already `CHECKED_OUT` today appears in none of the three - it's no longer part of today's open work. */
         TodayBoard: {
+            /** @description Today's room conflicts, worked out from the same facts the entries carry (who is physically in which room, today's arrivals and moves, arrivals without a room). The ones to act on first, then the informational ones; empty when there are none. */
+            roomConflicts?: components["schemas"]["RoomConflict"][];
             arrivingToday: components["schemas"]["TodayBoardEntry"][];
             departingToday: components["schemas"]["TodayBoardEntry"][];
             inHouse: components["schemas"]["TodayBoardEntry"][];
         };
+        RoomConflict: {
+            kind: components["schemas"]["RoomConflictKind"];
+            /** @description True for an ordinary turnover (shown grey, not counted as a conflict). */
+            informational: boolean;
+            /** @description The line to show. */
+            text: string;
+            /** @description The booking to open - the guest who has to act, or whose room has to be picked. */
+            bookingId: string;
+            /** @description The room concerned; absent when there is none. */
+            roomLabel?: string;
+            /** @description The room type, for a line about a stay with no room. */
+            roomName?: string;
+        };
+        /**
+         * @description `OVERSTAY_ARRIVAL` - a guest past check-out is in a room an arrival is due in; `ARRIVAL_ROOM_OCCUPIED` - somebody else is still in an arrival's room (waiting for a new room, or simply staying); `MOVE_ROOM_OCCUPIED` - a guest was moved into a room the earlier one has not left; `MOVE_WITHOUT_ROOM` - a move took effect with no room picked; `ARRIVAL_WITHOUT_ROOM` - an arrival has no room for tonight; `ARRIVAL_AFTER_DEPARTURE` - informational: an arrival's room has a guest due out today.
+         * @enum {string}
+         */
+        RoomConflictKind: "OVERSTAY_ARRIVAL" | "ARRIVAL_ROOM_OCCUPIED" | "MOVE_ROOM_OCCUPIED" | "MOVE_WITHOUT_ROOM" | "ARRIVAL_WITHOUT_ROOM" | "ARRIVAL_AFTER_DEPARTURE";
         /** @description Generic error shape used by all hand-written `{ error: "..." }` responses. */
         ErrorMessage: {
             error: string;
@@ -5590,6 +6165,26 @@ export interface components {
          * @enum {string}
          */
         HousekeepingStatus: "DIRTY" | "CLEAN";
+        /** @description One physical room on the Housekeeping page (`GET /housekeeping/rooms`). Deliberately carries nothing about who is in it: the page is read by people who see no guest data. */
+        HousekeepingRoom: {
+            roomUnitId: string;
+            roomId: string;
+            /** @description The room type's name. */
+            roomName: string;
+            unitLabel: string;
+            isActive: boolean;
+            housekeepingStatus: components["schemas"]["HousekeepingStatus"];
+            /** @description A guest is checked into the room right now (an overstaying guest included). */
+            occupied: boolean;
+            /** @description A guest expected today has this room and has not checked in - whether or not someone is still in it. */
+            arrivingToday: boolean;
+            /** @description A guest in the room is due out today (of two in it, either one). */
+            departingToday: boolean;
+            /** @description Days a guest in the room is past check-out (of two in it, the longest), `0` otherwise. */
+            overdueDays: number;
+            /** @description The room is blocked (`RoomUnitBlock`) today. */
+            outOfOrder: boolean;
+        };
         /** @description Body of `PATCH /room-units/{id}/housekeeping`. */
         HousekeepingStatusInput: {
             housekeepingStatus: components["schemas"]["HousekeepingStatus"];
@@ -5862,6 +6457,8 @@ export interface components {
         };
         /** @description The booking a room unit is showing on the map right now - either a guest checked in this moment, or, only when the unit isn't currently occupied, a guest expected to check in today. Never both - a unit shows at most one of these. "The unit" is the one the stay is in today, not the booking's last one: a guest with a move planned for a later night is shown where they are. */
         PropertyMapCurrentBooking: {
+            pendingRoomMove?: components["schemas"]["PendingRoomMove"];
+            roomStillHeld?: components["schemas"]["RoomStillHeld"];
             bookingId: string;
             guestName: string;
             checkOut: string;
@@ -5907,6 +6504,8 @@ export interface components {
             /** Format: date-time */
             imageUpdatedAt: string | null;
             units: components["schemas"]["PropertyMapUnit"][];
+            /** @description Today's expected arrivals with no room for tonight, by guest name. Empty when there are none. */
+            arrivalsWithoutRoom?: components["schemas"]["PropertyMapArrivalWithoutRoom"][];
         };
         /** @description Body of `PUT /bookings/{id}/room-unit`. `roomUnitId` must be present in the payload (either a string or explicit `null`) - deliberately NOT listed under `required` below despite that, because `org.openapitools:jackson-databind-nullable`'s Jakarta Bean Validation integration registers an `@UnwrapByDefault` `ValueExtractor` for `JsonNullable<T>`: a generated `@NotNull` on a `nullable: true` + `required` property would validate the *unwrapped* value, rejecting the exact `null` this field exists to accept. Presence is checked manually in `BookingService`, the same way other rules Bean Validation can't correctly express are handled elsewhere in this API (see `ValidationException`). */
         RoomUnitAssignmentInput: {
@@ -6000,6 +6599,36 @@ export interface components {
             /** @description The boundary date between the two segments to merge - some segment's `checkOut` equal to the next segment's `checkIn`. */
             splitDate: string;
         };
+        /** @description The schedule change of a quote with `canRearrange`, and its `blockers` as they were shown. */
+        BookingRearrangeInput: {
+            checkIn: string;
+            checkOut: string;
+            /** @description The room the stay keeps and is extended in. */
+            roomUnitId: string;
+            steps: components["schemas"]["BookingRearrangeStep"][];
+        };
+        BookingRearrangeStep: {
+            /** @description `BookingExtensionBlocker.segmentId`. */
+            segmentId: string;
+            /** @description `BookingExtensionBlocker.roomUnitId` - omitted or null to leave that booking without a room. */
+            roomUnitId?: string | null;
+        };
+        /** @description A booking holding nights an extension would add to its room, and what the server proposes for it. */
+        BookingExtensionBlocker: {
+            bookingId: string;
+            segmentId: string;
+            guestName: string;
+            action: components["schemas"]["BookingExtensionBlockerAction"];
+            /** @description The room it would move to - `MOVE` only. */
+            roomUnitId?: string;
+            /** @description The line to show, e.g. "Move Ann's booking to Room 104". */
+            text: string;
+        };
+        /**
+         * @description `MOVE` - not arrived, a free room of the type takes it; `UNASSIGN` - not arrived, no single room is free but the type has space, so it is left without one for now; `OPEN_BOOKING` - the guest has arrived (a move of theirs planned into this room): a person has to open that booking.
+         * @enum {string}
+         */
+        BookingExtensionBlockerAction: "MOVE" | "UNASSIGN" | "OPEN_BOOKING";
         /** @description Response of `POST /bookings/{id}/schedule/quote` - a non-mutating preview of what `PATCH /bookings/{id}/schedule` would do with the same request body - and of `POST /bookings/{id}/relocate/quote`, reused as-is rather than duplicated: there, `totalPrice` is the whole booking's new total after the relocation and `nights` describes the new segment being created. `totalPrice` is always computed (pure arithmetic over `RatePlan`/`Room.basePrice` for the requested dates, independent of availability); `available`/`reason` report whether applying this exact change would currently succeed. This is advisory, not a lock - the apply call re-validates from scratch inside its own `Serializable` transaction, so a `true` here can still lose a race to a concurrent change made between preview and apply. */
         BookingScheduleQuote: {
             /** @description Decimal(10,2) rendered as a string, recomputed for the requested `checkIn`/`checkOut`. */
@@ -6008,6 +6637,14 @@ export interface components {
             available: boolean;
             /** @description Set when `available` is `false` - the same wording `PATCH /bookings/{id}/schedule` would reject with. */
             reason: string | null;
+            /** @description A later departure in the room the stay already has, into nights other bookings hold there: one entry per booking in the way, while the room type has space for the added nights. Empty otherwise. */
+            blockers?: components["schemas"]["BookingExtensionBlocker"][];
+            /** @description True when every one of `blockers` can be moved or left without a room, so that `POST /bookings/{id}/schedule/rearrange` may be offered ("Rearrange and extend"). Absent otherwise. */
+            canRearrange?: boolean;
+            /** @description A later departure in the room the stay already has, into nights other bookings hold there that cannot be rearranged: `reason` names everybody who has it, from when, and what to do first, chosen by the server for this caller. True when that is to relocate this guest; a client shows the sentence with a link to relocating this booking. Absent otherwise. */
+            relocateFirst?: boolean;
+            /** @description The same refusal for a caller who cannot relocate this booking (every night of the stay is before today and the caller is below `MANAGER`) while another room of the same type can take the stay and the added nights: the sentence says to change the room unit first, and a client links to that field (`PUT /bookings/{id}/room-unit`, or the segment's for a stay split by a relocation). Absent otherwise. With no such room neither flag is set and the sentence says to ask a manager. */
+            roomUnitFirst?: boolean;
             /** @description True when this change would reopen a booking whose room is marked `PAID` (its price grows past what was paid, so it goes back to `CONFIRMED` and the guest owes the difference). Absent for a booking that is not `PAID` or whose price does not change. */
             reopensPaid?: boolean;
             /** @description Server-worded sentence for the confirm dialog, present together with `reopensPaid` or when a `PAID` booking's price drops ("the room stays paid, credit ..."). */
@@ -6095,6 +6732,10 @@ export interface components {
             segmentCount: number;
             /** @description Set only on the last segment of a guest still `CHECKED_IN` past `checkOut` (see `OverstayRule`): the exclusive end of the nights they are actually occupying beyond the agreed stay - tomorrow, so tonight is covered. Not an agreed date and never priced; availability counts the room as taken through it, so it can't be sold over the guest. Absent for every other segment. */
             overstayUntil?: string;
+            /** @description Tonight, set only on the segment whose room a guest in the house is still in because their new one is not picked (see `PendingRoomMove`): the guest is physically in this segment's room that night although its dates are over. The segment is listed even if it ended before `from`. The part of the stay without a room stays its own entry (`roomUnitId: null`). Not a booked night: `dailyAvailable` counts it once, under that part. Absent otherwise (and for a guest due out today, whose night is free). */
+            waitingForRoomNight?: string;
+            /** @description `true` when the guest of this booking has checked out: neither its dates nor its room can be changed (409), so the grid offers no move, resize or swap for it. Absent otherwise. */
+            checkedOut?: boolean;
         };
         /** @description Everything the booking calendar grid needs for one `[from, to)` date range in a single request: room types with their physical units and per-day availability counts, every overlapping non-cancelled booking, and every overlapping `RoomUnitBlock` (returned raw - overlapping blocks on the same unit are not merged or deduplicated server-side, same as `GET /room-units/{id}/blocks`; rendering the overlap is a client concern). */
         BookingCalendarResponse: {
@@ -6185,6 +6826,16 @@ export interface components {
             segments: components["schemas"]["BookingSegment"][];
             /** @description The `segments` entry the stay is in today (hotel date): the one holding tonight; before the first night the first; from the departure day on the last. For a guest in the house its room is where they are now - `roomUnit` is the *last* segment's room, which a move planned for a later night has not reached yet. */
             currentSegmentId?: string;
+            checkInRoomNeeded?: components["schemas"]["CheckInRoomNeeded"];
+            /** @description The `segments` entry whose room the stay is in today: `currentSegmentId`, except for a checked-in guest whose part of the stay holding today has begun with no room picked - then the earlier part whose room they are still in. Show this one's room as where the guest is. */
+            roomSegmentId?: string;
+            pendingRoomMove?: components["schemas"]["PendingRoomMove"];
+            /** @description Only on `GET /bookings/{id}`, for a guest in the house; absent otherwise and in lists. */
+            roomStillHeld?: components["schemas"]["RoomStillHeld"];
+            /** @description Present when this booking can no longer be checked in because its stay is over: the guest never arrived (`EXPECTED` or `NO_SHOW`, not cancelled) and the hotel date is past `checkOut`. The text is `POST /bookings/{id}/check-in`'s 409, ready to show in place of the button; changing the dates clears it. Absent otherwise. */
+            checkInClosedReason?: string;
+            /** @description Only on `GET /bookings?spaDate=...`, for a booking that is still servable but whose stay does not include that day (a guest who stayed on past check-out, or a date before arrival): a short sentence in words, e.g. "Stay ends 11 Dec - extend the stay first". The spa refuses such a booking until the stay is changed. Absent when the booking can be booked for that day, and everywhere else. */
+            spaUnavailableReason?: string;
             /** @description Only on `GET /bookings/{id}`, for a booking that can be checked in today (not cancelled, not checked in yet, a room assigned, `checkIn` not in the future) whose room still has another guest checked into it. Absent otherwise, and absent from every list. */
             roomOccupant?: components["schemas"]["TodayBoardRoomOccupant"];
             /** Format: date-time */
@@ -6193,6 +6844,8 @@ export interface components {
             updatedAt: string;
             /** @description Present only on the response to `POST /bookings/staff`, `PATCH /bookings/{id}/status` and `GET /bookings/{id}`, when front desk should look twice: on create, a party larger than the room type sleeps (adults + children over `Room.capacity`; an extra bed is a real thing staff do, so it warns, where the public `POST /bookings` refuses); on a cancelled booking, a `BOOKED` spa appointment whose order is already paid, which the cancellation left untouched (refund it and cancel the appointment by hand). Never stored: the cancelled-booking warning is read fresh on each `GET /bookings/{id}`, so it goes away on its own once the paid appointment is dealt with, and it is absent from lists. */
             warning?: string;
+            /** @description Only on the response to a room change that was made from today - `PUT /bookings/{id}/room-unit`, `PUT /bookings/{id}/segments/{segmentId}/room-unit`, `PATCH /bookings/{id}/schedule`, `POST /bookings/{id}/schedule/rearrange` and the swap: "Moved from today; earlier nights stay in Room 5". Ready to show as it is. Never stored. */
+            roomMoveNote?: string;
         };
         /** @description Body of `bookingCreateSchema`. */
         BookingCreateInput: {
@@ -6847,7 +7500,7 @@ export interface components {
             label: string;
             /** @description True if a `RoomUnitBlock` covers this day. */
             isBlocked: boolean;
-            /** @description True if a non-CANCELLED booking has this unit assigned and covers this day. */
+            /** @description True if a non-CANCELLED booking has this unit assigned and covers this day, or its guest is physically in it (overstaying, or `waitingForRoom`). */
             isBooked: boolean;
             /** @description `!isBlocked && !isBooked`. */
             isAvailable: boolean;
@@ -6857,6 +7510,8 @@ export interface components {
             blockReason: string | null;
             /** @description The name on the booking that holds this unit that day - set when `isBooked` is true. A screen shows it in place of `blockReason` on a day that has a booking (a block laid over a booking is still a booking day for the person looking at the room). */
             guestName?: string | null;
+            /** @description True for tonight on the room a guest in the house is still in because their new one is not picked (see `PendingRoomMove`). The room is marked taken, but `bookedCount`/`availableCount` count that night under the guest's new part of the stay, not here. */
+            waitingForRoom?: boolean;
         };
         /** @description Per-day inventory breakdown for staff, at both the room-type level (`unitCount`, `blockedCount`, `bookedCount`, `availableCount`) and the physical-room level (`units[]`). `availableCount` is the derived remainder (`unitCount - blockedCount - bookedCount`) and can go negative - that's not clamped away, since a negative remainder (e.g. after room units are deactivated) is exactly the thing staff need to see, not hide. `blockedCount` counts *distinct* blocked active units for the day (an overlapping second block on the same unit doesn't double-count); `bookedCount` counts bookings covering the day regardless of whether they have an assigned unit - an unassigned booking still occupies one unit of the type. */
         AvailabilityDay: {
@@ -6895,8 +7550,23 @@ export interface components {
             isAvailable: boolean;
             /** @description Minutes a scheduled treatment takes - null for every ordinary food/drink item. Copied onto `SpaAppointment.durationMinutes` at the moment an appointment is created, not read live afterward - the same "agreed terms are frozen" precedent as `BookingSegmentNightlyRate`, so editing this later never reflows an appointment already on the grid. Not listed under `required`: the codegen's `JsonNullable<T>` unwrapping makes a generated `@NotNull` on a `nullable: true` + `required` property reject the very null most rows need - see `RoomUnitPositionInput`'s own comment. */
             durationMinutes?: number | null;
+            /** @description Public path of the item's photo (`/uploads/menu/{id}/...`), absent when it has none. Shown to guests, so the file is public. */
+            imagePath?: string | null;
+            /** @description Author of a found photo. Absent for the hotel's own photo. */
+            imageCredit?: string | null;
+            /** @description Licence of a found photo ("CC BY 2.0", "Unsplash License"). The guest page shows the credit only where the licence requires attribution. */
+            imageLicense?: string | null;
+            /** @description Page the photo was found on. */
+            imageSourceUrl?: string | null;
             /** Format: date-time */
             createdAt: string;
+        };
+        MenuItemImageFromUrlInput: {
+            /** @description `https` link to the image file itself, on a host of `app.menu-images.allowed-hosts`. */
+            imageUrl: string;
+            credit?: string;
+            license?: string;
+            sourceUrl?: string;
         };
         /** @description Full replacement on PATCH — no partial update (same convention as `RoomInput`). `department` defaults to `KITCHEN` (most menu items are food) - existing rows migrated the same way; staff reassign drinks to `BAR` explicitly, or a treatment to `SPA`. */
         MenuItemInput: {
@@ -7273,12 +7943,12 @@ export interface components {
          * @description The fixed vocabulary of significant staff actions this system records. Deliberately not open-ended (a free-text action name) - a closed set is what makes "filter by action type" on `GET /audit-log` and a fixed dropdown in the admin UI possible at all. Adding a new kind of audited action means adding a value here (a plain `ALTER TYPE ... ADD VALUE` migration, same pattern already used for `Role`/`PrintDocumentType`), not widening this into a string.
          * @enum {string}
          */
-        AuditAction: "BOOKING_CREATED" | "BOOKING_STATUS_CHANGED" | "BOOKING_PAYMENT_NOTE_CHANGED" | "BOOKING_SCHEDULE_CHANGED" | "BOOKING_ROOM_ASSIGNED" | "BOOKING_RELOCATED" | "BOOKING_RELOCATION_UNDONE" | "BOOKING_REPRICED" | "BOOKING_CHECKED_IN" | "BOOKING_CHECKED_OUT" | "BOOKING_NO_SHOW_MARKED" | "BOOKING_FOLIO_PAYMENT_RECORDED" | "BOOKINGS_EXPORTED" | "ROOM_PRICE_CHANGED" | "RATE_OVERRIDE_CHANGED" | "ORDER_CLOSED" | "ORDER_CANCELLED" | "ROOM_CHARGE_POSTED" | "SHIFT_OPENED" | "SHIFT_CLOSED" | "SHIFT_EXPORTED" | "USER_CREATED" | "USER_ROLE_CHANGED" | "USER_ACTIVE_CHANGED" | "USER_PASSWORD_RESET" | "USER_FUNCTIONS_CHANGED" | "USER_CREDENTIALS_GRANTED" | "USER_OVERTIME_ELIGIBILITY_CHANGED" | "USER_ENROLLMENT_NUMBER_CHANGED" | "USER_STAFF_AREA_CHANGED" | "USER_FULL_NAME_CHANGED" | "USER_NAME_CHANGED" | "ROOM_UNIT_CREATED" | "ROOM_UNIT_UPDATED" | "ROOM_UNIT_DELETED" | "ROOM_UNIT_BLOCK_CREATED" | "ROOM_UNIT_BLOCK_DELETED" | "ROOM_UNIT_HOUSEKEEPING_CHANGED" | "ROOM_UNIT_POSITION_UPDATED" | "PROPERTY_MAP_IMAGE_UPDATED" | "PRINT_JOB_DISMISSED" | "SPA_APPOINTMENT_CREATED" | "SPA_APPOINTMENT_STATUS_CHANGED" | "POS_TABLE_POSITION_UPDATED" | "MAINTENANCE_TASK_CREATED" | "MAINTENANCE_TASK_STATUS_CHANGED" | "MAINTENANCE_TASK_BLOCKED" | "MAINTENANCE_TASK_BLOCK_LIFTED" | "GUEST_CREATED" | "GUEST_UPDATED" | "GUEST_DELETED" | "BOOKING_GUEST_LINKED" | "SPA_MAP_IMAGE_UPDATED" | "BOOKING_SEGMENT_ROOM_CHANGED" | "BOOKING_ROOMS_SWAPPED" | "SPA_APPOINTMENT_RESCHEDULED" | "SPA_APPOINTMENT_TREATMENT_ADDED" | "SPA_APPOINTMENT_TREATMENT_REMOVED" | "SPA_APPOINTMENT_TABLES_SWAPPED" | "SHIFT_CODE_CREATED" | "SHIFT_CODE_KIND_CHANGED" | "SHIFT_CODE_DISPLAY_COLOR_CHANGED" | "SHIFT_CODE_VERSIONED" | "EMPLOYEE_PATTERN_CHANGED" | "ROSTER_ENTRY_CREATED" | "ROSTER_ENTRY_MOVED" | "ROSTER_ENTRY_REASSIGNED" | "ROSTER_ENTRIES_SWAPPED" | "ROSTER_ENTRY_DELETED" | "ROSTER_ENTRY_LOCKED_CHANGED" | "ROSTER_MONTH_GENERATED" | "ROSTER_MONTH_COPIED" | "STAFF_AREA_COVERAGE_RULE_CHANGED" | "ATTENDANCE_PUNCH_RECORDED" | "ATTENDANCE_PUNCH_CORRECTED" | "ATTENDANCE_DAY_CORRECTED" | "RECEIPT_SETTINGS_UPDATED" | "RECEIPT_LOGO_CHANGED" | "EMPLOYEE_PAY_RATE_CHANGED" | "ROSTER_ACTUALS_EXPORTED" | "ROSTER_MONTH_IMPORTED" | "ROSTER_GRID_EXPORTED" | "ROSTER_GRID_IMPORTED" | "ATTENDANCE_DEVICE_CREATED" | "ATTENDANCE_DEVICE_UPDATED" | "ATTENDANCE_DEVICE_DELETED" | "MENU_ITEM_CREATED" | "MENU_ITEM_UPDATED" | "MENU_ITEM_DELETED" | "REVENUE_EXPORTED" | "LIFECYCLE_EMAIL_SETTINGS_UPDATED" | "NIGHT_AUDIT_CLOSED" | "VAT_SETTINGS_UPDATED" | "SERVICE_CHARGE_SETTINGS_UPDATED" | "BOOKING_TRACKER_TARGET_UPDATED" | "BOOKING_TRACKER_SNAPSHOT_UPDATED" | "LEDGER_ENTRY_POSTED" | "LEDGER_ENTRY_REVERSED" | "LEDGER_ACCOUNT_CREATED" | "SITEMINDER_ROOM_TYPE_MAPPING_CREATED" | "SITEMINDER_ROOM_TYPE_MAPPING_UPDATED" | "SITEMINDER_ROOM_TYPE_MAPPING_DELETED" | "RESTAURANT_MAP_IMAGE_UPDATED" | "ORDER_ITEM_VOIDED" | "GYM_DEVICE_COMMAND" | "GYM_DEVICE_CREATED" | "GYM_DEVICE_UPDATED" | "GYM_DEVICE_DELETED" | "GYM_RESERVATION_CREATED" | "GYM_RESERVATION_UPDATED" | "GYM_RESERVATION_CANCELLED" | "GYM_AUTOMATION_RESULT" | "GYM_HALL_SETTINGS_UPDATED" | "LIGHTING_DEVICE_CREATED" | "LIGHTING_DEVICE_UPDATED" | "LIGHTING_DEVICE_DELETED" | "LIGHTING_DEVICE_COMMAND" | "NOTIFICATION_SETTINGS_UPDATED" | "NOTIFICATION_LINK_CODE_CREATED" | "NOTIFICATION_CHANNEL_LINKED" | "NOTIFICATION_CHANNEL_UNLINKED" | "NOTIFICATION_LANGUAGE_UPDATED" | "SHIFT_CHANGE_REQUESTED" | "SHIFT_CHANGE_CANCELLED" | "SHIFT_CHANGE_APPROVED" | "SHIFT_CHANGE_REJECTED" | "SHIFT_CHANGE_EXPIRED" | "STAFF_BOT_SETTINGS_UPDATED" | "HR_VACATION_CHANGED" | "STAFF_EVE_REMINDER_CHANGED" | "STAFF_THERAPIST_MORNING_CHANGED";
+        AuditAction: "BOOKING_CREATED" | "BOOKING_STATUS_CHANGED" | "BOOKING_PAYMENT_NOTE_CHANGED" | "BOOKING_SCHEDULE_CHANGED" | "BOOKING_ROOM_ASSIGNED" | "BOOKING_RELOCATED" | "BOOKING_RELOCATION_UNDONE" | "BOOKING_REPRICED" | "BOOKING_CHECKED_IN" | "BOOKING_CHECKED_OUT" | "BOOKING_NO_SHOW_MARKED" | "BOOKING_FOLIO_PAYMENT_RECORDED" | "BOOKINGS_EXPORTED" | "ROOM_PRICE_CHANGED" | "RATE_OVERRIDE_CHANGED" | "ORDER_CLOSED" | "ORDER_CANCELLED" | "ROOM_CHARGE_POSTED" | "SHIFT_OPENED" | "SHIFT_CLOSED" | "SHIFT_EXPORTED" | "USER_CREATED" | "USER_ROLE_CHANGED" | "USER_ACTIVE_CHANGED" | "USER_PASSWORD_RESET" | "USER_FUNCTIONS_CHANGED" | "USER_CREDENTIALS_GRANTED" | "USER_OVERTIME_ELIGIBILITY_CHANGED" | "USER_ENROLLMENT_NUMBER_CHANGED" | "USER_STAFF_AREA_CHANGED" | "USER_FULL_NAME_CHANGED" | "USER_NAME_CHANGED" | "ROOM_UNIT_CREATED" | "ROOM_UNIT_UPDATED" | "ROOM_UNIT_DELETED" | "ROOM_UNIT_BLOCK_CREATED" | "ROOM_UNIT_BLOCK_DELETED" | "ROOM_UNIT_HOUSEKEEPING_CHANGED" | "ROOM_UNIT_POSITION_UPDATED" | "PROPERTY_MAP_IMAGE_UPDATED" | "PRINT_JOB_DISMISSED" | "SPA_APPOINTMENT_CREATED" | "SPA_APPOINTMENT_STATUS_CHANGED" | "POS_TABLE_POSITION_UPDATED" | "MAINTENANCE_TASK_CREATED" | "MAINTENANCE_TASK_STATUS_CHANGED" | "MAINTENANCE_TASK_BLOCKED" | "MAINTENANCE_TASK_BLOCK_LIFTED" | "GUEST_CREATED" | "GUEST_UPDATED" | "GUEST_DELETED" | "BOOKING_GUEST_LINKED" | "SPA_MAP_IMAGE_UPDATED" | "BOOKING_SEGMENT_ROOM_CHANGED" | "BOOKING_ROOMS_SWAPPED" | "SPA_APPOINTMENT_RESCHEDULED" | "SPA_APPOINTMENT_TREATMENT_ADDED" | "SPA_APPOINTMENT_TREATMENT_REMOVED" | "SPA_APPOINTMENT_TABLES_SWAPPED" | "SHIFT_CODE_CREATED" | "SHIFT_CODE_KIND_CHANGED" | "SHIFT_CODE_DISPLAY_COLOR_CHANGED" | "SHIFT_CODE_VERSIONED" | "EMPLOYEE_PATTERN_CHANGED" | "ROSTER_ENTRY_CREATED" | "ROSTER_ENTRY_MOVED" | "ROSTER_ENTRY_REASSIGNED" | "ROSTER_ENTRIES_SWAPPED" | "ROSTER_ENTRY_DELETED" | "ROSTER_ENTRY_LOCKED_CHANGED" | "ROSTER_MONTH_GENERATED" | "ROSTER_MONTH_COPIED" | "STAFF_AREA_COVERAGE_RULE_CHANGED" | "ATTENDANCE_PUNCH_RECORDED" | "ATTENDANCE_PUNCH_CORRECTED" | "ATTENDANCE_DAY_CORRECTED" | "RECEIPT_SETTINGS_UPDATED" | "RECEIPT_LOGO_CHANGED" | "EMPLOYEE_PAY_RATE_CHANGED" | "ROSTER_ACTUALS_EXPORTED" | "ROSTER_MONTH_IMPORTED" | "ROSTER_GRID_EXPORTED" | "ROSTER_GRID_IMPORTED" | "ATTENDANCE_DEVICE_CREATED" | "ATTENDANCE_DEVICE_UPDATED" | "ATTENDANCE_DEVICE_DELETED" | "MENU_ITEM_CREATED" | "MENU_ITEM_UPDATED" | "MENU_ITEM_DELETED" | "REVENUE_EXPORTED" | "LIFECYCLE_EMAIL_SETTINGS_UPDATED" | "NIGHT_AUDIT_CLOSED" | "VAT_SETTINGS_UPDATED" | "SERVICE_CHARGE_SETTINGS_UPDATED" | "BOOKING_TRACKER_TARGET_UPDATED" | "BOOKING_TRACKER_SNAPSHOT_UPDATED" | "LEDGER_ENTRY_POSTED" | "LEDGER_ENTRY_REVERSED" | "LEDGER_ACCOUNT_CREATED" | "SITEMINDER_ROOM_TYPE_MAPPING_CREATED" | "SITEMINDER_ROOM_TYPE_MAPPING_UPDATED" | "SITEMINDER_ROOM_TYPE_MAPPING_DELETED" | "RESTAURANT_MAP_IMAGE_UPDATED" | "ORDER_ITEM_VOIDED" | "GYM_DEVICE_COMMAND" | "GYM_DEVICE_CREATED" | "GYM_DEVICE_UPDATED" | "GYM_DEVICE_DELETED" | "GYM_RESERVATION_CREATED" | "GYM_RESERVATION_UPDATED" | "GYM_RESERVATION_CANCELLED" | "GYM_AUTOMATION_RESULT" | "GYM_HALL_SETTINGS_UPDATED" | "LIGHTING_DEVICE_CREATED" | "LIGHTING_DEVICE_UPDATED" | "LIGHTING_DEVICE_DELETED" | "LIGHTING_DEVICE_COMMAND" | "NOTIFICATION_SETTINGS_UPDATED" | "NOTIFICATION_LINK_CODE_CREATED" | "NOTIFICATION_CHANNEL_LINKED" | "NOTIFICATION_CHANNEL_UNLINKED" | "NOTIFICATION_LANGUAGE_UPDATED" | "SHIFT_CHANGE_REQUESTED" | "SHIFT_CHANGE_CANCELLED" | "SHIFT_CHANGE_APPROVED" | "SHIFT_CHANGE_REJECTED" | "SHIFT_CHANGE_EXPIRED" | "STAFF_BOT_SETTINGS_UPDATED" | "HR_VACATION_CHANGED" | "STAFF_EVE_REMINDER_CHANGED" | "STAFF_THERAPIST_MORNING_CHANGED" | "SHIFT_CODE_CERTIFICATE_CHANGED" | "ROSTER_MEDICAL_LEAVE_RECORDED" | "MEDICAL_CERTIFICATE_CREATED" | "MEDICAL_CERTIFICATE_FILES_ADDED" | "MEDICAL_CERTIFICATE_UPDATED" | "MEDICAL_CERTIFICATE_DELETED" | "MEDICAL_CERTIFICATE_FILE_DELETED" | "MEDICAL_CERTIFICATE_FILE_DOWNLOADED" | "PAYSLIP_CREATED" | "PAYSLIP_UPDATED" | "PAYSLIP_ISSUED" | "PAYSLIP_VOIDED" | "PAYSLIP_DELETED" | "PAYSLIP_SETTINGS_UPDATED" | "PAYSLIP_PROFILE_UPDATED";
         /**
          * @description Which kind of record `AuditLogEntry.entityId` refers to. Paired with `entityId` to look up one record's own history (e.g. a booking's). Values are SCREAMING_SNAKE_CASE, not the PascalCase entity class names, deliberately: Spring MVC's default `@RequestParam` enum conversion for a query parameter (unlike Jackson's JSON body deserialization) uses the enum constant's own `name()`, not a custom `@JsonValue` - a PascalCase value here would deserialize correctly in a JSON response body but fail to bind as a query parameter (`entityType=Booking` 400s while `entityType=BOOKING` works), which is exactly the asymmetry every other enum in this API avoids by keeping its JSON value identical to its Java constant name.
          * @enum {string}
          */
-        AuditEntityType: "BOOKING" | "ROOM" | "ORDER" | "SHIFT" | "USER" | "ROOM_UNIT" | "PROPERTY_MAP" | "PRINT_JOB" | "MAINTENANCE_TASK" | "TABLE" | "SPA_APPOINTMENT" | "GUEST" | "SPA_MAP" | "SHIFT_CODE" | "ROSTER_ENTRY" | "STAFF_AREA_COVERAGE_RULE" | "ATTENDANCE_PUNCH" | "EMPLOYEE_PAY_RATE" | "ATTENDANCE_DEVICE" | "MENU_ITEM" | "PAYMENT" | "SETTINGS" | "NIGHT_AUDIT" | "LEDGER_ENTRY" | "LEDGER_ACCOUNT" | "SITEMINDER_ROOM_TYPE_MAPPING" | "RESTAURANT_MAP" | "GYM_DEVICE" | "GYM_RESERVATION" | "GYM_HALL_SETTINGS" | "LIGHTING_DEVICE" | "SHIFT_CHANGE_REQUEST";
+        AuditEntityType: "BOOKING" | "ROOM" | "ORDER" | "SHIFT" | "USER" | "ROOM_UNIT" | "PROPERTY_MAP" | "PRINT_JOB" | "MAINTENANCE_TASK" | "TABLE" | "SPA_APPOINTMENT" | "GUEST" | "SPA_MAP" | "SHIFT_CODE" | "ROSTER_ENTRY" | "STAFF_AREA_COVERAGE_RULE" | "ATTENDANCE_PUNCH" | "EMPLOYEE_PAY_RATE" | "ATTENDANCE_DEVICE" | "MENU_ITEM" | "PAYMENT" | "SETTINGS" | "NIGHT_AUDIT" | "LEDGER_ENTRY" | "LEDGER_ACCOUNT" | "SITEMINDER_ROOM_TYPE_MAPPING" | "RESTAURANT_MAP" | "GYM_DEVICE" | "GYM_RESERVATION" | "GYM_HALL_SETTINGS" | "LIGHTING_DEVICE" | "SHIFT_CHANGE_REQUEST" | "MEDICAL_CERTIFICATE" | "PAYSLIP";
         /** @description One row from the append-only audit log - see the AuditLog tag description for what gets recorded and why. `summary` is written in plain language by the service action that triggered it, meant to be read directly by a hotel manager, not reconstructed by the client from raw before/after field values - deliberately not a generic entity diff (see the backend's `AuditLogService` for the reasoning: a diff of every field is both harder to read and, for the fields that actually matter here, no more precise than a sentence written at the one point in the code that already knows what changed and why it matters). */
         AuditLogEntry: {
             id: string;
@@ -7442,6 +8112,12 @@ export interface components {
             displayColor?: string | null;
             /** @description A default guessed for `"9"`/`"9S"` specifically, set only when `displayColor` is null - same "suggest, don't silently apply" shape as `suggestedKind`. Computed from whichever `RosterImportShiftColorMapping` row is already on file resolving that code (the accountant's own yellow/light-blue distinction for the two "9" shifts - see this schema's own description) if one exists yet; every other code gets no suggestion here, since nothing else was ever told apart by cell colour in the source spreadsheet. */
             suggestedColor?: string | null;
+            /** @description A day with this code is sick leave that a medical certificate is expected for (`MC`). Only an `ABSENCE` code can have it. A classification like `kind`, changed in place by `PATCH /shift-codes/{id}/requires-certificate`. A missing certificate is never a block. */
+            requiresCertificate: boolean;
+        };
+        /** @description Body of `PATCH /shift-codes/{id}/requires-certificate`. */
+        ShiftCodeRequiresCertificateInput: {
+            requiresCertificate: boolean;
         };
         /** @description Body of `PATCH /shift-codes/{id}/display-color`. `displayColor` may be omitted or sent explicitly `null` to clear a code back to unset - the grid's neutral fallback applies again - so, unlike `ShiftCodeKindUpdateInput.kind`, it is deliberately left out of `required`: a `nullable: true` property that's also `required` generates a `@NotNull` that rejects the very null this endpoint needs to accept (the codegen's `JsonNullable<T>` wrapper unwraps before Bean Validation sees it - see CLAUDE.md's Code generation section). */
         ShiftCodeDisplayColorUpdateInput: {
@@ -7459,6 +8135,8 @@ export interface components {
             countsAsWorked: boolean;
             isPaid: boolean;
             effectiveFrom: string;
+            /** @description `ABSENCE` codes only (400 otherwise). Omitted: kept from the code's previous version, or false for a new code (and false whenever `kind` is not `ABSENCE`). */
+            requiresCertificate?: boolean;
         };
         /** @description Body of `POST /shift-codes/{id}/versions`. No `staffArea` or `code` - they are the edited code's own. `effectiveFrom` is optional (today when omitted). The interval fields and `displayColor` are nullable and so left out of `required` (see CLAUDE.md's Code generation section); omitting one means "none" (an OP/PH-style code with no hours, or no colour), not "keep the old value" - the form sends every field. */
         ShiftCodeVersionInput: {
@@ -7472,6 +8150,8 @@ export interface components {
             countsAsWorked: boolean;
             isPaid: boolean;
             displayColor?: string | null;
+            /** @description `ABSENCE` codes only (400 otherwise). Unlike the fields above, omitting it keeps the current value (false whenever `kind` is not `ABSENCE`). */
+            requiresCertificate?: boolean;
         };
         /** @description Body of `PATCH /shift-codes/{id}/kind`. */
         ShiftCodeKindUpdateInput: {
@@ -7520,10 +8200,240 @@ export interface components {
             /** @description The id of a `PENDING` shift request on this entry (at most one); absent when there is none. */
             pendingShiftRequestId?: string;
             pendingShiftRequestType?: components["schemas"]["ShiftChangeRequestType"];
+            /** @description `GET /roster` only: the medical certificate covering this employee and date (the newest if several), on an entry whose code has `requiresCertificate`; absent (or null) otherwise. */
+            certificateId?: string;
             /** Format: date-time */
             createdAt: string;
             /** Format: date-time */
             updatedAt: string;
+        };
+        /** @description A medical certificate kept for one employee and a period of hotel dates (both ends inclusive, at most 90 days). It stands on its own: removing a roster day never removes it, and nothing deletes it automatically. Health data: only the `HR` job function and ADMIN can read a certificate at all. */
+        MedicalCertificate: {
+            id: string;
+            employeeUserId: string;
+            employeeName: string;
+            fromDate: string;
+            toDate: string;
+            /** @description Absent when there is no note. */
+            note?: string;
+            uploadedByUserId: string;
+            uploadedByName: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** @description How many files the certificate holds. For every reader. */
+            fileCount: number;
+            /** @description The files on record. */
+            files?: components["schemas"]["MedicalCertificateFile"][];
+        };
+        /** @description One file of a certificate - its metadata only; the content is a separate download. */
+        MedicalCertificateFile: {
+            id: string;
+            originalName: string;
+            /** @description `application/pdf`, `image/jpeg` or `image/png`, found in the file's own bytes. */
+            contentType: string;
+            /** Format: int64 */
+            sizeBytes: number;
+            /** Format: date-time */
+            uploadedAt: string;
+        };
+        /** @description Body of `PATCH /medical-certificates/{id}`. An omitted field is kept. `note` is nullable and so left out of `required` (see CLAUDE.md's Code generation section); `null` clears it. */
+        MedicalCertificateUpdateInput: {
+            fromDate?: string;
+            toDate?: string;
+            note?: string | null;
+        };
+        /**
+         * @description Which column of the slip a line is printed in.
+         * @enum {string}
+         */
+        PayslipSide: "INCOME" | "DEDUCTION";
+        /**
+         * @description `DRAFT` is freely edited and can be deleted; `ISSUED` is frozen; `VOID` is an issued slip withdrawn with a reason (kept on record, printed with a VOID mark).
+         * @enum {string}
+         */
+        PayslipStatus: "DRAFT" | "ISSUED" | "VOID";
+        /** @description One line of a slip. `label` is a frozen copy of the template's label; `displayLabel` is what is printed ("Other (uniform)" - the label with its note). `amount` is a decimal string with two decimals; a zero line prints "-". */
+        PayslipLine: {
+            id: string;
+            side: components["schemas"]["PayslipSide"];
+            position: number;
+            label: string;
+            displayLabel: string;
+            allowsNote: boolean;
+            /** @description Up to 60 characters, only on a line whose template allowed a note. */
+            note?: string;
+            amount: string;
+        };
+        /** @description One employee's month as printed. The employee block and the company block are copies taken when the slip was made (the company block again when it was issued). `totalIncome`, `totalDeduction` and `netIncome` are computed by the server from the lines on every read - a client never sums. */
+        Payslip: {
+            id: string;
+            employeeUserId: string;
+            /** @description The month, `YYYY-MM`. */
+            period: string;
+            employeeName: string;
+            department?: string;
+            position?: string;
+            joinDate?: string;
+            codeName?: string;
+            title: string;
+            companyNameTh: string;
+            addressTh: string;
+            addressEn: string;
+            status: components["schemas"]["PayslipStatus"];
+            /** @description Income lines then deduction lines, each in template order. */
+            lines: components["schemas"]["PayslipLine"][];
+            totalIncome: string;
+            totalDeduction: string;
+            netIncome: string;
+            /** Format: date-time */
+            issuedAt?: string;
+            issuedByName?: string;
+            /** Format: date-time */
+            voidedAt?: string;
+            voidedByName?: string;
+            voidReason?: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            prefilledFrom?: components["schemas"]["PayslipPrefillSource"];
+        };
+        /** @description One row of `GET /payslips`. */
+        PayslipSummary: {
+            id: string;
+            employeeUserId: string;
+            employeeName: string;
+            department?: string;
+            period: string;
+            status: components["schemas"]["PayslipStatus"];
+            netIncome: string;
+            /** Format: date-time */
+            issuedAt?: string;
+        };
+        PayslipCreateInput: {
+            employeeUserId: string;
+            period: string;
+        };
+        PayslipPrepareInput: {
+            period: string;
+        };
+        PayslipPrepareResult: {
+            created: components["schemas"]["PayslipSummary"][];
+        };
+        PayslipLineInput: {
+            id: string;
+            /** @description A decimal string, 0 to 9,999,999.99, at most two decimals. Checked by the service so the refusal is in words. */
+            amount: string;
+            /** @description Up to 60 characters; blank = none. */
+            note?: string;
+        };
+        /** @description Body of `PATCH /payslips/{id}`: the whole editable content. A snapshot field left out is cleared; `lines` names every line of the slip once. */
+        PayslipUpdateInput: {
+            employeeName: string;
+            department?: string;
+            position?: string;
+            joinDate?: string;
+            codeName?: string;
+            lines: components["schemas"]["PayslipLineInput"][];
+        };
+        PayslipVoidInput: {
+            reason: string;
+        };
+        PayslipTemplateLine: {
+            label: string;
+            /** @description A line of this label may carry a short note printed after it ("Other (uniform)"). */
+            allowsNote: boolean;
+        };
+        /** @description The template a new payslip copies. Texts as the hotel prints them (Thai name and address, English address, title). */
+        PayslipSettings: {
+            title: string;
+            companyNameTh: string;
+            addressTh: string;
+            addressEn: string;
+            incomeLines: components["schemas"]["PayslipTemplateLine"][];
+            deductionLines: components["schemas"]["PayslipTemplateLine"][];
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        /** @description Body of `PUT /settings/payslip`. Replaces everything. */
+        PayslipSettingsInput: {
+            title: string;
+            companyNameTh: string;
+            addressTh: string;
+            addressEn: string;
+            incomeLines: components["schemas"]["PayslipTemplateLine"][];
+            deductionLines: components["schemas"]["PayslipTemplateLine"][];
+        };
+        /**
+         * @description Where a new draft's content came from, in the order tried: `EMPLOYEE_DEFAULTS` (the employee has a payroll profile with something in it), `PREVIOUS_SLIP` (their latest non-void slip), `EMPLOYEE_RECORD` (the user record). Per field the profile's value wins where it is set; the amounts come from the profile's standard amounts if it has any, otherwise from the previous slip.
+         * @enum {string}
+         */
+        PayslipPrefillSource: "EMPLOYEE_DEFAULTS" | "PREVIOUS_SLIP" | "EMPLOYEE_RECORD";
+        /** @description One standard amount - a template line (side + label) and the amount that line starts at on every new slip. */
+        PayslipProfileLine: {
+            side: components["schemas"]["PayslipSide"];
+            label: string;
+            /** @description A decimal string with two decimals. */
+            amount: string;
+            /** @description False when the template no longer has this label - the amount is ignored when a slip is made. */
+            inTemplate: boolean;
+        };
+        /** @description An employee's payroll profile: what stays the same from one payslip to the next. Text fields are free text as printed ("Mr.Somchai Example", "F&B Dept."); all are optional. With none set, `hasProfile` is false. */
+        PayslipProfile: {
+            employeeUserId: string;
+            /** @description The name on the user record (full name, else name) - what a slip is prefilled with when no profile name is set. */
+            employeeName: string;
+            active: boolean;
+            hasProfile: boolean;
+            /** @description The name as printed on the slip. */
+            displayName?: string;
+            department?: string;
+            position?: string;
+            joinDate?: string;
+            codeName?: string;
+            /** @description Sorted income then deduction, in template order; labels the template no longer has last. */
+            standardLines: components["schemas"]["PayslipProfileLine"][];
+        };
+        PayslipProfileOverview: {
+            /** @description The template's current income lines - the rows of the amounts column. */
+            incomeLines: components["schemas"]["PayslipTemplateLine"][];
+            deductionLines: components["schemas"]["PayslipTemplateLine"][];
+            employees: components["schemas"]["PayslipProfile"][];
+        };
+        PayslipProfileLineInput: {
+            side: components["schemas"]["PayslipSide"];
+            label: string;
+            /** @description A decimal string, 0 to 9,999,999.99, at most two decimals; blank = not a standard amount. Checked by the service so the refusal is in words. */
+            amount: string;
+        };
+        /** @description Body of `PUT /payslips/profiles/{employeeUserId}` - the whole profile. A field left out is cleared. */
+        PayslipProfileInput: {
+            displayName?: string;
+            department?: string;
+            position?: string;
+            joinDate?: string;
+            codeName?: string;
+            standardLines: components["schemas"]["PayslipProfileLineInput"][];
+        };
+        PayslipFixedLineInput: {
+            side: components["schemas"]["PayslipSide"];
+            label: string;
+        };
+        PayslipSaveAsProfileInput: {
+            /** @description The lines of this slip that are the same every month (side + label). */
+            fixedLines: components["schemas"]["PayslipFixedLineInput"][];
+        };
+        /** @description What `POST /roster/medical-leave` did, day by day. */
+        RosterMedicalLeaveResult: {
+            /** @description Days that had no entry and have one now. */
+            createdDates: string[];
+            /** @description Days whose entry with another code was replaced. */
+            replacedDates: string[];
+            /** @description Days that already had the code. */
+            unchangedDates: string[];
+            /** @description The replaced days whose entry was locked ("do not move"). */
+            unlockedDates: string[];
+            certificate?: components["schemas"]["MedicalCertificate"];
         };
         /** @description Body of `POST /roster/entries`. */
         RosterEntryCreateInput: {
@@ -7574,14 +8484,19 @@ export interface components {
             skippedExisting: number;
             /** @description Cells whose shift code has no version in force on the target date. */
             skippedNoCurrentCode: number;
+            /** @description Sick-leave cells (a code with `requiresCertificate`), never copied. */
+            skippedSickLeave: number;
         };
         /** @description Response of `GET /roster` and `POST /roster/generate`. */
         RosterMonth: {
+            /** @description `POST /roster/generate` only: days left empty because the employee's pattern has a sick-leave code. Absent everywhere else. */
+            skippedSickLeave?: number;
             year: number;
             month: number;
             entries: components["schemas"]["RosterEntry"][];
             employees: components["schemas"]["RosterEmployee"][];
-            coverageWarnings: components["schemas"]["RosterCoverageWarning"][];
+            /** @description Absent for a manager without the `HR` job function. */
+            coverageWarnings?: components["schemas"]["RosterCoverageWarning"][];
         };
         StaffAreaCoverageRule: {
             staffArea: components["schemas"]["StaffArea"];
@@ -7597,7 +8512,7 @@ export interface components {
         /** @description One distinct name found in the sheet (trimmed, internal whitespace collapsed - nothing more) and how it currently resolves. Names are never matched automatically - `mapped: false` means a person must map this one, via `POST /roster/import/name-mappings`, before `POST /roster/import/commit` can succeed. */
         RosterImportNameEntry: {
             rawName: string;
-            /** @description How many day-cells in the sheet belong to this name - context for how much a wrong mapping would affect. */
+            /** @description How many day-cells in the sheet belong to this name - context for how much a wrong mapping would affect. 0 for a person whose row is empty all month: with `replaceMonth` they are still a name to map (the import cannot know whose shifts to remove otherwise); without it such a row is ignored and not listed. */
             occurrences: number;
             mapped: boolean;
             /** @description Set when `mapped` is true - either a previously-remembered mapping, or one already given in this session. */
@@ -7628,6 +8543,20 @@ export interface components {
             existingShiftCodeDescription: string;
             newShiftCodeDescription: string;
         };
+        /** @description An existing entry that "Replace this month" leaves as it is although the file says something else for that day (another code, or a day off): the entry is locked, or its code needs a medical certificate (sick leave - a fact the HR director recorded, with or without a certificate). A day where the file agrees with such an entry is counted as unchanged, not listed here. */
+        RosterImportKeptEntry: {
+            employeeName: string;
+            date: string;
+            /** @description The code text of the entry that stays. */
+            existingShiftCode: string;
+            /** @description Its hours, for display. */
+            existingShiftCodeDescription: string;
+            /**
+             * @description `LOCKED` wins when the entry is both locked and sick leave. `INACTIVE`: the entry belongs to a deactivated employee whose row in the file is empty all month - a deactivated employee keeps their entries; it takes precedence over the other two.
+             * @enum {string}
+             */
+            reason: "LOCKED" | "SICK_LEAVE" | "INACTIVE";
+        };
         /** @description Response of `POST /roster/import/preview` - a dry run. Nothing is written by this call, not even a remembered mapping; it only reports what parsing the file, as it stands right now, would do. `canCommit` is true only once every name is mapped, every ambiguous "9" is resolved, and `issues` is empty. */
         RosterImportPreview: {
             /** @description Opaque reference to this file, held server-side - pass back to `POST /roster/import/commit` once `canCommit` is true. */
@@ -7638,9 +8567,17 @@ export interface components {
             codes: components["schemas"]["RosterImportCodeEntry"][];
             issues: components["schemas"]["RosterImportIssue"][];
             collisions: components["schemas"]["RosterImportCollision"][];
-            /** @description How many `RosterEntry` rows committing right now would actually create - excludes collisions and anything still unresolved. */
+            /** @description How many `RosterEntry` rows committing right now would actually create - excludes collisions and anything still unresolved. With `replaceMonth` it counts both the new days and the replacements of a different code. */
             entriesToCreate: number;
             canCommit: boolean;
+            /** @description True when the upload was made with "Replace this month with the file". Then, for every person the file names and every day of the month, the roster is made to match the file as a difference, not a wipe: the same code as in the database stays untouched (id, note and a waiting shift request are kept); another code removes the old entry and creates the new; a day off in the file removes the entry (so does a row empty all month: a person the file names with no shifts loses all the month's shifts - they are in `names` with `occurrences: 0` and must be mapped); a free day with a code in the file gets an entry. Never touched: a locked entry, and an entry whose code needs a medical certificate (sick leave) - they are listed in `kept`. People the file does not name are not touched. Past days are included; attendance punches are a separate table and do not change. `collisions` is empty in this mode. Staff get no message about the change, as with every import. False: nothing of this applies and the three fields below are 0 / empty. */
+            replaceMonth: boolean;
+            /** @description How many existing entries committing right now would delete (replacements of a different code and days off included). 0 unless `replaceMonth`. */
+            entriesToRemove: number;
+            /** @description How many days already match the file (same code), left as they are. 0 unless `replaceMonth`. */
+            entriesUnchanged: number;
+            /** @description Existing entries that stay although the file differs - see `RosterImportKeptEntry`. Empty unless `replaceMonth`. */
+            kept: components["schemas"]["RosterImportKeptEntry"][];
         };
         /** @description Body of `POST /roster/import/name-mappings`. Exactly one of `employeeUserId` (map to an existing account) or `newEmployeeName` (create a no-login account on the spot) must be given - never both, never neither. */
         RosterImportNameMappingInput: {
@@ -7676,6 +8613,12 @@ export interface components {
             month: number;
             created: number;
             skippedCollisions: number;
+            /** @description Entries deleted by "Replace this month" (those a different code or a day off in the file replaced). 0 in the ordinary mode. */
+            removed: number;
+            /** @description Days that already matched the file in "Replace this month". 0 in the ordinary mode. */
+            unchanged: number;
+            /** @description Entries left although the file differed (locked, or sick leave) in "Replace this month". 0 in the ordinary mode. */
+            kept: number;
         };
         /** @description One `(employeeUserId, date)` cell where the uploaded file disagrees with the current `RosterEntry` state. Unchanged cells are never listed here, only counted (`RosterGridImportPreview.unchangedCount`) - see that schema's own description for why a full re-sync, not a wholesale replace, is how this import behaves. */
         RosterGridImportDiffRow: {
@@ -7834,9 +8777,10 @@ export interface components {
             correctionId?: string;
             /**
              * Format: date-time
-             * @description Present only on a voided punch (only returned with `includeVoided=true`): replaced by a correction, no longer counted anywhere, kept as history.
+             * @description Present only on a voided punch (only returned with `includeVoided=true`): replaced by a correction or removed as a duplicate scan, no longer counted anywhere, kept as history.
              */
             voidedAt?: string;
+            /** @description Who corrected the day. Absent when the system removed a duplicate scan. */
             voidedByEmail?: string;
             voidReason?: string;
             /** @description The correction that voided this punch - the same value as `correctionId` on the punches that correction recorded. A correction of a day with no punches voids nothing: it is known by `correctionId` alone. */
@@ -7988,10 +8932,13 @@ export interface components {
             /** @description Decimal(10,2) string: those `unpaidOverstayNights` valued at the room type's price for each date (price grid, else base price) - the price they are charged at. Absent when there are no overstay nights. */
             unpaidOverstayValue?: string;
             guestName: string;
-            /** @description The room type's name. */
+            /** @description The room type of the night of the reviewed date (for a date outside the stay, of the nearest night) - after a move, not necessarily the booking's own room type. */
             roomName: string;
-            /** @description The assigned physical room's label, or null if none is assigned. */
+            /** @description The label of the physical room the guest is in on the reviewed date (for a date outside the stay, the nearest night's), or null if none is assigned. */
             roomUnitLabel: string | null;
+            /** @description As `Booking.checkInClosedReason`, judged against today, not the reviewed date. */
+            checkInClosedReason?: string;
+            checkInRoomNeeded?: components["schemas"]["CheckInRoomNeeded"];
             checkIn: string;
             checkOut: string;
             status: components["schemas"]["BookingStatus"];
@@ -8948,10 +9895,12 @@ export interface components {
             summaryStaff: boolean;
             /** @description Summary block: shift requests waiting for a decision. Default on. */
             summaryRequests: boolean;
+            /** @description Summary block: "Room conflicts: N" with up to three room lines, no guest names. Default on. */
+            summaryRoomConflicts: boolean;
             /** Format: date-time */
             updatedAt: string;
         };
-        /** @description Body of `PUT /settings/staff-bot` - every field of `StaffBotSettings` except `updatedAt`. */
+        /** @description Body of `PUT /settings/staff-bot` - every field of `StaffBotSettings` except `updatedAt`; `summaryRoomConflicts` may be omitted (unchanged). */
         StaffBotSettingsUpdateInput: {
             myShiftsEnabled: boolean;
             myDayEnabled: boolean;
@@ -8996,6 +9945,8 @@ export interface components {
             summaryRooms: boolean;
             summaryStaff: boolean;
             summaryRequests: boolean;
+            /** @description Omitted = unchanged. */
+            summaryRoomConflicts?: boolean;
         };
         NotificationStatus: {
             /** @description False when the server has no `TELEGRAM_BOT_TOKEN` - nothing is polled or sent then. */
@@ -9190,6 +10141,20 @@ export interface components {
         };
         /** @description Token is valid but lacks the required role (`MANAGER` or above). */
         ForbiddenManagerPlus: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "error": "Forbidden"
+                 *     }
+                 */
+                "application/json": components["schemas"]["ErrorMessage"];
+            };
+        };
+        /** @description Token is valid but the caller is neither `ADMIN` nor holds the `HR` job function (a manager without `HR` included). */
+        ForbiddenAdminOrHr: {
             headers: {
                 [name: string]: unknown;
             };
@@ -10760,6 +11725,36 @@ export interface operations {
             };
         };
     };
+    listHousekeepingRooms: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every physical room, in no particular order. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HousekeepingRoom"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Neither CASHIER or above nor the HOUSEKEEPER function. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
     updateRoomUnitHousekeeping: {
         parameters: {
             query?: never;
@@ -10794,7 +11789,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenCashierPlus"];
+            /** @description Neither CASHIER or above nor the HOUSEKEEPER function. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
             /** @description Room unit not found. */
             404: {
                 headers: {
@@ -11391,6 +12394,8 @@ export interface operations {
                 status?: components["schemas"]["BookingStatus"];
                 /** @description Case-insensitive substring match against `guestName` - lets a phone-sized "charge to room" picker search by typing instead of scrolling a long list of same-day bookings. Not available on `GET /bookings/export` (that stays a bulk date-range report, not a guest lookup tool). */
                 guestName?: string;
+                /** @description The day a treatment is being booked for - the spa booking form's list. Leaves out the bookings the spa can never serve (cancelled, checked out, no-show) and sets `spaUnavailableReason` on one whose stay does not include that day (`SpaBookingRules#requireServable` is the rule; this is its answer, so a client never compares dates itself). */
+                spaDate?: string;
             };
             header?: never;
             path?: never;
@@ -11946,7 +12951,62 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorMessage"];
                 };
             };
-            /** @description The new dates are no longer available at the type level, `roomUnitId` is blocked or already booked for an overlapping stay, a concurrent conflicting change was detected (Postgres serialization failure, SQLSTATE `40001`), or (multi-segment booking only) the change would touch more than one segment (both dates moving, or neither). */
+            /** @description The new dates are no longer available at the type level, `roomUnitId` is blocked or already booked for an overlapping stay (for a later departure in the room the stay already has, the sentence names who holds it, from which night, and what to do first, as in `BookingScheduleQuote.relocateFirst` / `roomUnitFirst`), a concurrent conflicting change was detected (Postgres serialization failure, SQLSTATE `40001`), or (multi-segment booking only) the change would touch more than one segment (both dates moving, or neither). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    rearrangeAndExtendBooking: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BookingRearrangeInput"];
+            };
+        };
+        responses: {
+            /** @description The extended booking. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Booking"];
+                };
+            };
+            /** @description Body failed validation. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"] | components["schemas"]["ErrorMessage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenCashierPlus"];
+            /** @description Booking not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description The rooms changed since the quote, the extension cannot be arranged any more, or a concurrent change won (Postgres serialization failure, SQLSTATE `40001`). Nothing was changed. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12902,6 +13962,137 @@ export interface operations {
                      *       "error": "Menu item not found"
                      *     }
                      */
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    uploadMenuItemImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Format: binary */
+                    file: string;
+                    credit?: string;
+                    license?: string;
+                    sourceUrl?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The menu item with its new photo. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MenuItem"];
+                };
+            };
+            /** @description No file, an unsupported type, a file over 8 MB, or a credit field that is too long. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenManagerPlus"];
+            /** @description Menu item not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    deleteMenuItemImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The menu item without a photo. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MenuItem"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenManagerPlus"];
+            /** @description Menu item not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    setMenuItemImageFromUrl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MenuItemImageFromUrlInput"];
+            };
+        };
+        responses: {
+            /** @description The menu item with its new photo. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MenuItem"];
+                };
+            };
+            /** @description The link is not allowed, or the image could not be downloaded or is not a usable image. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenManagerPlus"];
+            /** @description Menu item not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
                     "application/json": components["schemas"]["ErrorMessage"];
                 };
             };
@@ -17162,6 +18353,40 @@ export interface operations {
             };
         };
     };
+    getMenuImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: string;
+                filename: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The image file. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": string;
+                    "image/png": string;
+                    "image/webp": string;
+                };
+            };
+            /** @description No such file. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
     listShiftCodes: {
         parameters: {
             query?: {
@@ -17217,7 +18442,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            /** @description Caller is below MANAGER; or the write would change whether the code needs a medical certificate (`requiresCertificate`, a new version that drops it included) and they are not ADMIN. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
             /** @description A version of this `(staffArea, code)` already starts on `effectiveFrom` (one version per start date). Use `POST /shift-codes/{id}/versions` to change it. */
             409: {
                 headers: {
@@ -17263,7 +18496,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            /** @description Caller is below MANAGER; or the write would change whether the code needs a medical certificate (`requiresCertificate`, a new version that drops it included) and they are not ADMIN. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
             /** @description No such shift code. */
             404: {
                 headers: {
@@ -17381,6 +18622,52 @@ export interface operations {
             };
         };
     };
+    updateShiftCodeRequiresCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShiftCodeRequiresCertificateInput"];
+            };
+        };
+        responses: {
+            /** @description The updated shift code. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShiftCode"];
+                };
+            };
+            /** @description The code's kind is not `ABSENCE`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description No such shift code. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
     listEmployeePatterns: {
         parameters: {
             query?: never;
@@ -17400,7 +18687,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     setEmployeePattern: {
@@ -17427,17 +18714,17 @@ export interface operations {
                     "application/json": components["schemas"]["EmployeePattern"];
                 };
             };
-            /** @description `defaultShiftCodeId` belongs to a different `staffArea` than the one given, or isn't active. */
+            /** @description `defaultShiftCodeId` belongs to a different `staffArea` than the one given or isn't active (a plain error message), or is a sick-leave code (`ValidationError` on `defaultShiftCodeId`). */
             400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorMessage"];
+                    "application/json": components["schemas"]["ValidationError"];
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
             /** @description No such employee. */
             404: {
                 headers: {
@@ -17579,6 +18866,992 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["ForbiddenManagerPlus"];
+        };
+    };
+    recordMedicalLeave: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    employeeUserId: string;
+                    /** @description YYYY-MM-DD, a hotel date. */
+                    fromDate: string;
+                    /** @description YYYY-MM-DD, inclusive. */
+                    toDate: string;
+                    shiftCodeId: string;
+                    /** @description Up to 300 characters, kept with the certificate. */
+                    note?: string;
+                    /** @description 0-5 files, PDF/JPEG/PNG by content, 10 MB each. Repeat the field per file. */
+                    files?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Which days changed, and the certificate if files were sent. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RosterMedicalLeaveResult"];
+                };
+            };
+            /** @description A bad period, a deactivated employee, a retired code or one that doesn't need a certificate, a note without a file, too long a note, more than 5 files, a file over 10 MB or not a PDF/JPEG/PNG. Nothing was changed. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Neither `ADMIN` nor `HR`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description No such employee or shift code. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description The roster changed while this was being saved. Nothing was changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    listPayslips: {
+        parameters: {
+            query?: {
+                period?: string;
+                employeeUserId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The matching payslips. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayslipSummary"][];
+                };
+            };
+            /** @description Neither filter given, or `period` is not `YYYY-MM`. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+        };
+    };
+    createPayslip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayslipCreateInput"];
+            };
+        };
+        responses: {
+            /** @description The new draft. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Payslip"];
+                };
+            };
+            /** @description Bad `period`, one too far ahead, or a deactivated employee. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such employee. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description The employee already has a live payslip for that month. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    preparePayslips: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayslipPrepareInput"];
+            };
+        };
+        responses: {
+            /** @description The drafts created by this call (empty when there was nothing to prepare). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayslipPrepareResult"];
+                };
+            };
+            /** @description Bad `period` or one too far ahead. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+        };
+    };
+    getPayslip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The payslip. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Payslip"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such payslip. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    deletePayslip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OkTrue"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such payslip. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description The payslip is issued or void. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    updatePayslip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayslipUpdateInput"];
+            };
+        };
+        responses: {
+            /** @description The saved draft with its totals. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Payslip"];
+                };
+            };
+            /** @description A field or an amount is not acceptable, or the net would be negative. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such payslip. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description The payslip is not a draft. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    issuePayslip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The issued payslip. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Payslip"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such payslip. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description Not a draft. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    voidPayslip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayslipVoidInput"];
+            };
+        };
+        responses: {
+            /** @description The voided payslip. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Payslip"];
+                };
+            };
+            /** @description No reason. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such payslip. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description Not an issued payslip. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    correctPayslip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayslipVoidInput"];
+            };
+        };
+        responses: {
+            /** @description The new draft. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Payslip"];
+                };
+            };
+            /** @description No reason. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such payslip. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description Not an issued payslip. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    listPayslipProfiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The employees' profiles. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayslipProfileOverview"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+        };
+    };
+    updatePayslipProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                employeeUserId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayslipProfileInput"];
+            };
+        };
+        responses: {
+            /** @description The saved profile. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayslipProfile"];
+                };
+            };
+            /** @description A field or an amount is not acceptable. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such employee. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    savePayslipAsProfile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayslipSaveAsProfileInput"];
+            };
+        };
+        responses: {
+            /** @description The saved profile. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayslipProfile"];
+                };
+            };
+            /** @description A listed line is not on this slip, or is listed twice. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+            /** @description No such payslip. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description The payslip is void. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    getPayslipSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The template. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayslipSettings"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    updatePayslipSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PayslipSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description The saved template. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayslipSettings"];
+                };
+            };
+            /** @description A text is empty or too long, a list is empty or too long, or a label is empty or too long. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    listMedicalCertificates: {
+        parameters: {
+            query?: {
+                employeeUserId?: string;
+                from?: string;
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The matching certificates. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MedicalCertificate"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
+        };
+    };
+    createMedicalCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    employeeUserId: string;
+                    fromDate: string;
+                    toDate: string;
+                    note?: string;
+                    files?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description The new certificate. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MedicalCertificate"];
+                };
+            };
+            /** @description A bad period or note, no file, more than 5, one over 10 MB or not a PDF/JPEG/PNG. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Not `HR` or ADMIN. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description No such employee. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    deleteMedicalCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OkTrue"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Not ADMIN. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description No such certificate. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    updateMedicalCertificate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MedicalCertificateUpdateInput"];
+            };
+        };
+        responses: {
+            /** @description The certificate as it is now. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MedicalCertificate"];
+                };
+            };
+            /** @description A bad period or note. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Not `HR` or ADMIN. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description No such certificate. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    addMedicalCertificateFiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    files?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description The certificate with all its files. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MedicalCertificate"];
+                };
+            };
+            /** @description No file, more than 5, one over 10 MB or not a PDF/JPEG/PNG. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidationError"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Not `HR` or ADMIN. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description No such certificate. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    downloadMedicalCertificateFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                fileId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The file, with the content type found in it at upload. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/pdf": string;
+                    "image/jpeg": string;
+                    "image/png": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Not `HR` or ADMIN. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description No such certificate or file. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+        };
+    };
+    deleteMedicalCertificateFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                fileId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The certificate with the files left. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MedicalCertificate"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Not ADMIN. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description No such certificate or file. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
+            /** @description It is the certificate's only file. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorMessage"];
+                };
+            };
         };
     };
     createRosterEntry: {
@@ -17861,7 +20134,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     setStaffAreaCoverageRule: {
@@ -17889,7 +20162,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
         };
     };
     listAttendancePunches: {
@@ -17916,7 +20189,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     recordAttendancePunch: {
@@ -17942,7 +20215,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
             /** @description No such employee. */
             404: {
                 headers: {
@@ -17986,7 +20259,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
             /** @description No such employee. */
             404: {
                 headers: {
@@ -18021,7 +20294,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     getTodayShiftBoard: {
@@ -18043,7 +20316,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     getServerTime: {
@@ -18065,7 +20338,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
         };
     };
     listAttendanceDevices: {
@@ -18087,7 +20360,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
         };
     };
     createAttendanceDevice: {
@@ -18122,7 +20395,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
             /** @description A device with this serial is already registered. */
             409: {
                 headers: {
@@ -18160,7 +20433,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
             /** @description Device not found. */
             404: {
                 headers: {
@@ -18225,7 +20498,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
             /** @description Device not found. */
             404: {
                 headers: {
@@ -18277,7 +20550,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
             /** @description Device not found. */
             404: {
                 headers: {
@@ -18315,7 +20588,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     createEmployeePayRate: {
@@ -18341,7 +20614,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
             /** @description No such employee. */
             404: {
                 headers: {
@@ -18375,7 +20648,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     exportRosterGrid: {
@@ -18425,6 +20698,11 @@ export interface operations {
                     file: string;
                     year: number;
                     month: number;
+                    /**
+                     * @description Replace this month with the file. Off (the default): an entry already on a day is never overwritten, it is a collision. On: for the people the file names (mapped names of this import) and the days of this month, the roster is brought in line with the file - see `RosterImportPreview.replaceMonth`. The mode is stored with the staged file; `POST /roster/import/commit` uses the one the preview was made with.
+                     * @default false
+                     */
+                    replaceMonth?: boolean;
                 };
             };
         };
@@ -20107,7 +22385,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     getShiftRequestDeciders: {
@@ -20129,7 +22407,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
+            403: components["responses"]["ForbiddenAdminOrHr"];
         };
     };
     setHrVacation: {
@@ -20456,7 +22734,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["ForbiddenManagerPlus"];
+            403: components["responses"]["Forbidden"];
         };
     };
     getLightingStatus: {
