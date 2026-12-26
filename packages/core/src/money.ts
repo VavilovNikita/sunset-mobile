@@ -15,8 +15,23 @@ export function formatBaht(amount: string | null | undefined): string {
   return `${negative ? "-" : ""}฿${grouped}.${fraction.padEnd(2, "0")}`;
 }
 
+/**
+ * Money as a person types it -> the API's plain decimal text ("1500.50"), or null if it isn't one.
+ * The comma follows sunset-beach's lib/moneyInput.ts: with a point in the text, or before exactly three
+ * digits, it groups thousands; otherwise a single comma is the decimal point. Phone keyboards in many
+ * locales offer only a comma, and dropping it turned "7,50" into 750.
+ */
+export function parseMoneyText(input: string): string | null {
+  const text = input.trim();
+  const parts = text.split(",");
+  const decimalComma = !text.includes(".") && parts.length === 2 && parts[1]?.length !== 3;
+  const plain = decimalComma ? parts.join(".") : parts.join("");
+  return /^\d+(\.\d{1,2})?$/.test(plain) ? plain : null;
+}
+
 function toSatang(input: string): number | null {
-  const trimmed = input.trim().replace(/,/g, "");
+  const trimmed = parseMoneyText(input);
+  if (trimmed === null) return null;
   if (!/^\d{1,8}(\.\d{1,2})?$/.test(trimmed)) return null;
   const [whole = "0", fraction = ""] = trimmed.split(".");
   return Number(whole) * 100 + Number(fraction.padEnd(2, "0"));

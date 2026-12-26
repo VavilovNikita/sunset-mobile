@@ -1,3 +1,5 @@
+import { parseMoneyText } from "@sunset/core";
+
 /**
  * Form checks for the settings screens, matching what the API's input schemas accept (MenuItemInput
  * price >= 0, TableInput capacity 1-50, UserCreateInput/ResetPasswordInput password 8-200, block
@@ -6,9 +8,8 @@
 
 /** A price as typed ("1,500.50") -> the number the API takes, or null. Zero is allowed (a free item). */
 export function parsePrice(input: string): number | null {
-  const t = input.trim().replace(/,/g, "");
-  if (!/^\d+(\.\d{1,2})?$/.test(t)) return null;
-  return Number(t);
+  const t = parseMoneyText(input);
+  return t === null ? null : Number(t);
 }
 
 export function parseWhole(input: string, min: number, max: number): number | null {

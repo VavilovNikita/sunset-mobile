@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addDays, cashChange, createLatestGuard, formatBaht, formatDate, formatTimestamp, hotelDateKey, isDateKey } from "../src";
+import { addDays, cashChange, createLatestGuard, formatBaht, formatDate, formatTimestamp, hotelDateKey, isDateKey, parseMoneyText } from "../src";
 
 describe("hotel dates", () => {
   it("today is Bangkok's day, not UTC's (00:00-06:59 Bangkok is still yesterday in UTC)", () => {
@@ -27,6 +27,22 @@ describe("money display", () => {
     expect(formatBaht("1234567.5")).toBe("฿1,234,567.50");
     expect(formatBaht(null)).toBe("—");
     expect(formatBaht("n/a")).toBe("n/a");
+  });
+});
+
+describe("typed money", () => {
+  it("reads a comma as the decimal point unless it groups thousands", () => {
+    expect(parseMoneyText("7,50")).toBe("7.50");
+    expect(parseMoneyText("1500,5")).toBe("1500.5");
+    expect(parseMoneyText("1,500")).toBe("1500");
+    expect(parseMoneyText("1,234,567")).toBe("1234567");
+    expect(parseMoneyText("12,345.50")).toBe("12345.50");
+  });
+  it("refuses what isn't an amount instead of cutting it down to one", () => {
+    for (const bad of ["", "abc", "-5", "1.234", "1,2345", "1.2.3", ","]) expect(parseMoneyText(bad), bad).toBeNull();
+  });
+  it("cash change understands the comma too", () => {
+    expect(cashChange("99.50", "100,50")).toEqual({ ok: true, tendered: "100.50", change: "1.00" });
   });
 });
 

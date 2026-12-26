@@ -1,4 +1,5 @@
 import type { Schemas } from "@sunset/api-client/staff";
+import { parseMoneyText } from "@sunset/core";
 
 type Booking = Schemas["Booking"];
 type BookingStatus = Schemas["BookingStatus"];
@@ -79,7 +80,6 @@ export function validateCancelReason(reason: string): string | null {
 
 /** A folio payment amount as typed: a positive decimal with at most two places. The server checks the ceiling. */
 export function parsePaymentAmount(input: string): string | null {
-  const t = input.trim().replace(/,/g, "");
-  if (!/^\d+(\.\d{1,2})?$/.test(t)) return null;
-  return Number(t) > 0 ? t : null;
+  const t = parseMoneyText(input);
+  return t !== null && Number(t) > 0 ? t : null;
 }
