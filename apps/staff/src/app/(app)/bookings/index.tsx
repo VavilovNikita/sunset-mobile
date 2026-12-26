@@ -50,7 +50,7 @@ function BookingsBody() {
           { value: "ALL", label: "All" },
           { value: "NEW", label: "Tentative" },
           { value: "CONFIRMED", label: "Confirmed" },
-          { value: "PAID", label: "Paid" },
+          { value: "PAID", label: "Room paid" },
           { value: "CANCELLED", label: "Cancelled" },
         ]}
         value={status}

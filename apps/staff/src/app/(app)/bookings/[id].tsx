@@ -8,11 +8,32 @@ import { Badge, Body, Button, Card, Choice, ErrorText, Field, Label, Loading, Ro
 import { RequireCapability } from "../../../components/Guard";
 import { confirmAsActor } from "../../../components/ActorConfirm";
 import { ask } from "../../../lib/ask";
-import { OCCUPANCY_LABELS, STATUS_LABELS, overdueDaysFor, overdueLabel, parsePaymentAmount, statusActions, stayActions, validateCancelReason } from "../../../lib/frontDesk";
+import {
+  OCCUPANCY_LABELS,
+  STATUS_LABELS,
+  checkOutLines,
+  moneyLine,
+  occupantLine,
+  overdueDaysFor,
+  overdueLabel,
+  parsePaymentAmount,
+  roomLabel,
+  roomToday,
+  statusActions,
+  stayActions,
+  validateCancelReason,
+} from "../../../lib/frontDesk";
 import { useAction, useLoad } from "../../../lib/hooks";
 import { useSignedIn } from "../../../lib/session";
 
 type Booking = Schemas["Booking"];
+type PaymentMethod = Schemas["FolioPaymentMethod"];
+
+const PAYMENT_METHODS: { value: PaymentMethod; label: string }[] = [
+  { value: "CASH", label: "Cash" },
+  { value: "CARD", label: "Card" },
+  { value: "OTHER", label: "Other" },
+];
 
 export default function BookingCard() {
   return (
@@ -28,9 +49,14 @@ function BookingBody() {
   const booking = useLoad(() => call(api.GET("/bookings/{id}", { params: { path: { id } } }), "Could not load the booking."), [api, id]);
   // Folio figures change with every payment and check-out; bumping this reloads them.
   const [folioVersion, setFolioVersion] = useState(0);
+  // The server's sentence about a room change ("Moved from today; ..."); only the write's own response carries it.
+  const [moveNote, setMoveNote] = useState<string | null>(null);
   const update = (b: Booking) => {
     booking.apply(b);
+    setMoveNote(b.roomMoveNote ?? null);
     setFolioVersion((v) => v + 1);
+    // Who else holds the room is only on the full read, never on a write's response.
+    void booking.reload();
   };
 
   if (booking.loading && !booking.data) return <Loading />;
@@ -47,26 +73,30 @@ function BookingBody() {
     <Screen>
       <Title>{b.guestName}</Title>
       <ErrorText>{booking.error}</ErrorText>
+      {b.warning ? <Card accent={colors.amber}><Body>{b.warning}</Body></Card> : null}
+      {moveNote ? <Card accent={colors.sea}><Body>{moveNote}</Body></Card> : null}
       <Summary booking={b} />
       <Stay booking={b} onChange={update} />
       <RoomAssignment booking={b} onChange={update} />
       <StatusPanel booking={b} onChange={update} />
-      <Folio booking={b} version={folioVersion} onPaid={() => setFolioVersion((v) => v + 1)} />
+      <Folio booking={b} version={folioVersion} onPaid={() => { setFolioVersion((v) => v + 1); void booking.reload(); }} />
     </Screen>
   );
 }
 
 function Summary({ booking: b }: { booking: Booking }) {
+  const money = moneyLine(b);
   return (
     <Card>
       <Row style={{ flexWrap: "wrap" }}>
         <Badge text={STATUS_LABELS[b.status]} color={b.status === "PAID" ? colors.green : b.status === "NEW" ? colors.sea : b.status === "CANCELLED" ? colors.ink3 : colors.slate} />
         <Badge text={OCCUPANCY_LABELS[b.occupancyStatus]} color={colors.ink3} />
         {b.purpose !== "STANDARD" ? <Badge text={b.purpose === "COMPLIMENTARY" ? "Complimentary" : "House use"} color={colors.ink3} /> : null}
+        {money?.owed ? <Badge text={money.text} color={colors.amber} /> : null}
       </Row>
-      <Body>{`${b.room.name}${b.roomUnit ? ` · ${b.roomUnit.label}` : ""}`}</Body>
+      <Body>{roomLabel(b)}</Body>
       <Body muted>{`${formatDate(b.checkIn)} → ${formatDate(b.checkOut)} · ${b.adults} adult${b.adults === 1 ? "" : "s"}${b.children ? `, ${b.children} child${b.children === 1 ? "" : "ren"}` : ""}`}</Body>
-      <Body muted>{`Room total ${formatBaht(b.totalPrice)} · ${b.channel.replace("_", " ").toLowerCase()}${b.externalReference ? ` · ref ${b.externalReference}` : ""}`}</Body>
+      <Body muted>{`Stay total ${formatBaht(b.totalPrice)} · ${b.channel.replace("_", " ").toLowerCase()}${b.externalReference ? ` · ref ${b.externalReference}` : ""}`}</Body>
       {b.guestPhone ? <Body muted>{b.guestPhone}</Body> : null}
       {b.guestEmail ? <Body muted>{b.guestEmail}</Body> : null}
       {b.notes ? <Body>{`Notes: ${b.notes}`}</Body> : null}
@@ -85,6 +115,9 @@ function Stay({ booking: b, onChange }: { booking: Booking; onChange: (b: Bookin
   const today = hotelDateKey(new Date());
   const can = stayActions(b, today);
   const overdue = overdueLabel(overdueDaysFor(b, today));
+  const [leaving, setLeaving] = useState(false);
+  const occupant = can.checkIn ? occupantLine(b.roomOccupant) : null;
+  const dirty = roomToday(b)?.roomUnit?.housekeepingStatus === "DIRTY";
 
   async function checkIn() {
     setNote(null);
@@ -92,15 +125,6 @@ function Stay({ booking: b, onChange }: { booking: Booking; onChange: (b: Bookin
     if (r.ok) {
       onChange(r.data.booking);
       setNote(r.data.warning ?? null);
-    }
-  }
-  async function checkOut() {
-    setNote(null);
-    const r = await action.run(() => call(api.POST("/bookings/{id}/check-out", { params: { path: { id: b.id } } }), "Could not check out."));
-    if (r.ok) {
-      onChange(r.data.booking);
-      // Front desk warns, it doesn't block: the guest is checked out either way.
-      if (isPositiveAmount(r.data.outstandingBalance)) setNote(`${formatBaht(r.data.outstandingBalance)} still owed — collect it.`);
     }
   }
   async function noShow() {
@@ -115,11 +139,24 @@ function Stay({ booking: b, onChange }: { booking: Booking; onChange: (b: Bookin
       {overdue ? (
         <Body>{`${overdue} — was due out on ${formatDate(b.checkOut)} and is still checked in, so the room is held tonight. Check out if they've left; extend the stay on the web admin if they're staying.`}</Body>
       ) : null}
-      {can.lateArrival ? <Body>{`Was due to arrive on ${formatDate(b.checkIn)}. Check in, or mark a no-show.`}</Body> : null}
+      {b.checkInClosedReason ? <Body>{b.checkInClosedReason}</Body> : null}
+      {b.roomStillHeld ? <Body>{b.roomStillHeld.reason}</Body> : null}
+      {can.lateArrival && can.checkIn ? <Body>{`Was due to arrive on ${formatDate(b.checkIn)}. Check in, or mark a no-show.`}</Body> : null}
       {can.checkIn ? (
         <>
-          <Button title="Check in" busy={action.busy} disabled={can.needsRoom} onPress={() => void checkIn()} />
-          {can.needsRoom ? <Body muted>Assign a room before checking in.</Body> : null}
+          {occupant ? <Body>{occupant}</Body> : null}
+          <Button
+            title="Check in"
+            busy={action.busy}
+            disabled={can.needsRoom}
+            onPress={() =>
+              // Read before the action, not after it: the front desk may still go ahead.
+              dirty
+                ? ask("Room not cleaned", `${roomLabel(b)} is marked as not cleaned. Check ${b.guestName} in anyway?`, [{ text: "Back", style: "cancel" }, { text: "Check in anyway", onPress: () => void checkIn() }])
+                : void checkIn()
+            }
+          />
+          {can.needsRoom ? <Body muted>{b.checkInRoomNeeded?.reason ?? "Assign a room before checking in."}</Body> : null}
         </>
       ) : null}
       {can.noShow ? (
@@ -131,15 +168,25 @@ function Stay({ booking: b, onChange }: { booking: Booking; onChange: (b: Bookin
         />
       ) : null}
       {can.checkOut ? (
-        <Button
-          title="Check out"
-          busy={action.busy}
-          onPress={() =>
-            overdue
-              ? ask("Check out", `Check ${b.guestName} out now? They were due out on ${formatDate(b.checkOut)}.`, [{ text: "Cancel", style: "cancel" }, { text: "Check out", onPress: () => void checkOut() }])
-              : void checkOut()
-          }
-        />
+        leaving ? (
+          <CheckOut
+            booking={b}
+            onBack={() => setLeaving(false)}
+            onDone={(result) => {
+              setLeaving(false);
+              onChange(result.booking);
+              setNote(isPositiveAmount(result.outstandingBalance) ? `${formatBaht(result.outstandingBalance)} still owed - collect it.` : null);
+            }}
+          />
+        ) : (
+          <Button
+            title="Check out…"
+            onPress={() => {
+              setNote(null);
+              setLeaving(true);
+            }}
+          />
+        )
       ) : null}
       {!can.checkIn && !can.noShow && !can.checkOut ? <Body muted>{OCCUPANCY_LABELS[b.occupancyStatus]}</Body> : null}
       {note ? <Body>{note}</Body> : null}
@@ -148,44 +195,137 @@ function Stay({ booking: b, onChange }: { booking: Booking; onChange: (b: Bookin
   );
 }
 
-/** Assign a physical room. Only the never-relocated (single-segment) case - the server rejects the rest. */
-function RoomAssignment({ booking: b, onChange }: { booking: Booking; onChange: (b: Booking) => void }) {
+/**
+ * The one check-out confirmation (the web's CheckOutDialog): what is owed is said before the button, and
+ * for a guest leaving early the desk decides whether the room is released and what they pay. Every
+ * amount is the server's preview.
+ */
+function CheckOut({ booking: b, onBack, onDone }: { booking: Booking; onBack: () => void; onDone: (r: Schemas["CheckOutResult"]) => void }) {
   const { api } = useSignedIn();
   const action = useAction();
-  const relocated = b.segments.length > 1;
-  const editable = !relocated && b.status !== "CANCELLED" && b.occupancyStatus !== "CHECKED_OUT";
-  const units = useLoad(async () => (editable ? call(api.GET("/room-units"), "Could not load rooms.") : { ok: true as const, data: [], status: 200 }), [api, editable]);
-  const [unitId, setUnitId] = useState<string | null>(b.roomUnitId);
-  const options = (units.data ?? []).filter((u) => u.roomId === b.roomId && u.isActive)
-    .sort((x, y) => x.label.localeCompare(y.label, undefined, { numeric: true }))
-    .map((u) => ({ value: u.id, label: u.label, hint: u.housekeepingStatus === "DIRTY" ? "not cleaned" : undefined }));
+  const preview = useLoad(() => call(api.GET("/bookings/{id}/check-out/preview", { params: { path: { id: b.id } } }), "Could not work out the check-out."), [api, b.id]);
+  const [plan, setPlan] = useState<"STAYED" | "FULL" | "KEEP" | null>(null);
+  const p = preview.data;
+  if (!p) {
+    return (
+      <View style={{ gap: 8 }}>
+        {preview.loading ? <Loading /> : null}
+        <ErrorText>{preview.error}</ErrorText>
+        <Button title="Back" variant="secondary" onPress={onBack} />
+      </View>
+    );
+  }
+  const canShorten = p.early && p.shortenable;
+  const after = canShorten && plan === "STAYED" ? p.shortenedOutstandingBalance : p.outstandingBalance;
+  const owes = isPositiveAmount(after);
 
-  async function save(roomUnitId: string | null) {
-    const r = await action.run(() => call(api.PUT("/bookings/{id}/room-unit", { params: { path: { id: b.id } }, body: { roomUnitId } }), "Could not change the room."));
-    if (r.ok) onChange(r.data);
+  async function confirm() {
+    const shortenStay = canShorten && plan !== "KEEP";
+    const r = await action.run(() =>
+      call(
+        api.POST("/bookings/{id}/check-out", { params: { path: { id: b.id } }, body: { shortenStay, chargeUnusedNights: shortenStay && plan === "FULL" } }),
+        "Could not check out.",
+      ),
+    );
+    if (r.ok) onDone(r.data);
   }
 
-  if (relocated) {
-    return (
+  return (
+    <View style={{ gap: 8 }}>
+      <Label>{`Check ${b.guestName} out now?`}</Label>
+      {p.early && !p.shortenable ? <Body>{`Booked until ${formatDate(b.checkOut)}. ${p.reason ?? ""} The dates and price stay as they are.`}</Body> : null}
+      {canShorten ? (
+        <>
+          <Body>{`Booked until ${formatDate(b.checkOut)} - leaving ${p.nightsReleased} night${p.nightsReleased === 1 ? "" : "s"} early. What does the guest pay for the room?`}</Body>
+          <Choice
+            options={[
+              { value: "STAYED", label: "Nights stayed", hint: `room ${formatBaht(p.shortenedRoomTotal)}, released` },
+              { value: "FULL", label: "Full booking", hint: `room ${formatBaht(p.currentRoomTotal)}, released` },
+              { value: "KEEP", label: "Don't release", hint: `stays booked until ${formatDate(b.checkOut)}` },
+            ]}
+            value={plan}
+            onChange={setPlan}
+          />
+        </>
+      ) : null}
+      {canShorten && !plan ? null : checkOutLines(p, after).map((line) => <Body key={line}>{line}</Body>)}
+      {owes && (!canShorten || plan) ? <Body muted>Checking out doesn't collect it. Record the payment in the folio first, or check out and leave it as a debt.</Body> : null}
+      <Row>
+        <Button title={owes ? "Check out anyway" : "Check out"} busy={action.busy} disabled={canShorten && !plan} onPress={() => void confirm()} />
+        <Button title="Back" variant="secondary" disabled={action.busy} onPress={onBack} />
+      </Row>
+      <ErrorText>{action.error}</ErrorText>
+    </View>
+  );
+}
+
+/**
+ * The physical room. A stay in one part can be given any free room of its type; for a relocated stay the
+ * phone offers only the part the server says needs a room now - the rest is done on the web admin.
+ */
+function RoomAssignment({ booking: b, onChange }: { booking: Booking; onChange: (b: Booking) => void }) {
+  const relocated = b.segments.length > 1;
+  const needed = b.checkInRoomNeeded ?? b.pendingRoomMove;
+  if (b.status === "CANCELLED" || b.occupancyStatus === "CHECKED_OUT") return null;
+  if (!relocated) return <RoomPicker key={b.roomUnitId ?? "none"} booking={b} roomId={b.roomId} current={b.roomUnitId} onChange={onChange} />;
+  return (
+    <>
       <Card>
         <Label>Rooms</Label>
         {b.segments.map((s) => (
           <Body key={s.id} muted>{`${formatDate(s.checkIn)} → ${formatDate(s.checkOut)} · ${s.room.name}${s.roomUnit ? ` · ${s.roomUnit.label}` : " · no room"}`}</Body>
         ))}
-        <Body muted>A relocated stay - change its rooms on the web admin.</Body>
+        <Body muted>A relocated stay - other changes to its rooms are made on the web admin.</Body>
       </Card>
+      {needed ? <RoomPicker key={needed.segmentId} booking={b} roomId={needed.roomId} segmentId={needed.segmentId} current={null} reason={needed.reason} onChange={onChange} /> : null}
+    </>
+  );
+}
+
+function RoomPicker({
+  booking: b,
+  roomId,
+  segmentId,
+  current,
+  reason,
+  onChange,
+}: {
+  booking: Booking;
+  roomId: string;
+  segmentId?: string;
+  current: string | null;
+  reason?: string;
+  onChange: (b: Booking) => void;
+}) {
+  const { api } = useSignedIn();
+  const action = useAction();
+  const units = useLoad(() => call(api.GET("/room-units"), "Could not load rooms."), [api]);
+  const [unitId, setUnitId] = useState<string | null>(current);
+  const options = (units.data ?? [])
+    .filter((u) => u.roomId === roomId && u.isActive)
+    .sort((x, y) => x.label.localeCompare(y.label, undefined, { numeric: true }))
+    .map((u) => ({ value: u.id, label: u.label, hint: u.housekeepingStatus === "DIRTY" ? "not cleaned" : undefined }));
+
+  async function save(roomUnitId: string | null) {
+    const r = await action.run(() =>
+      segmentId
+        ? call(api.PUT("/bookings/{id}/segments/{segmentId}/room-unit", { params: { path: { id: b.id, segmentId } }, body: { roomUnitId } }), "Could not change the room.")
+        : call(api.PUT("/bookings/{id}/room-unit", { params: { path: { id: b.id } }, body: { roomUnitId } }), "Could not change the room."),
     );
+    if (r.ok) onChange(r.data);
   }
-  if (!editable) return null;
+
   return (
-    <Card accent={b.roomUnitId === null ? colors.amber : undefined}>
+    <Card accent={current === null ? colors.amber : undefined}>
       <Label>Room</Label>
+      {reason ? <Body>{reason}</Body> : null}
       <ErrorText>{units.error}</ErrorText>
       {units.loading && !units.data ? <Loading /> : null}
       <Choice options={options} value={unitId} onChange={setUnitId} />
       <Row>
-        <Button title="Assign room" busy={action.busy} disabled={!unitId || unitId === b.roomUnitId} onPress={() => void save(unitId)} />
-        {b.roomUnitId ? <Button title="Unassign" variant="secondary" disabled={action.busy} onPress={() => void save(null)} /> : null}
+        <Button title="Assign room" busy={action.busy} disabled={!unitId || unitId === current} onPress={() => void save(unitId)} />
+        {/* A guest in the house always has a room - the server refuses to take it away. */}
+        {current && b.occupancyStatus !== "CHECKED_IN" ? <Button title="Unassign" variant="secondary" disabled={action.busy} onPress={() => void save(null)} /> : null}
       </Row>
       <Body muted>The server checks the room is free for these dates.</Body>
       <ErrorText>{action.error}</ErrorText>
@@ -194,22 +334,44 @@ function RoomAssignment({ booking: b, onChange }: { booking: Booking; onChange: 
 }
 
 function StatusPanel({ booking: b, onChange }: { booking: Booking; onChange: (b: Booking) => void }) {
-  const { api } = useSignedIn();
+  const { api, user } = useSignedIn();
   const action = useAction();
   const [cancelling, setCancelling] = useState(false);
   const [reason, setReason] = useState("");
-  const actions = statusActions(b.status);
+  // What marking PAID has to collect (the server's figure); null until asked, and never typed or worked out here.
+  const [toCollect, setToCollect] = useState<string | null>(null);
+  const [method, setMethod] = useState<PaymentMethod | null>(null);
+  const actions = statusActions(b.status, b.occupancyStatus);
   if (actions.length === 0) return null;
 
-  async function setStatus(status: Schemas["BookingStatus"], cancellationReason?: string) {
+  async function setStatus(status: Schemas["BookingStatus"], extra: { cancellationReason?: string; payment?: Schemas["FolioPaymentInput"] } = {}) {
     const r = await action.run(() =>
-      call(api.PATCH("/bookings/{id}", { params: { path: { id: b.id } }, body: { status, cancellationReason: cancellationReason ?? null } }), "Could not change the status."),
+      call(api.PATCH("/bookings/{id}", { params: { path: { id: b.id } }, body: { status, ...extra } }), "Could not change the status."),
     );
     if (r.ok) {
       setCancelling(false);
       setReason("");
+      setToCollect(null);
+      setMethod(null);
       onChange(r.data);
     }
+  }
+
+  // PAID never writes money off: whatever is still owed has to come with the change as a payment, or the
+  // server refuses it (BookingStatusInput.payment). Nothing owed - it is only a status change.
+  async function markPaid() {
+    const folio = await action.run(() => call(api.GET("/bookings/{id}/folio", { params: { path: { id: b.id } } }), "Could not load what is owed."));
+    if (!folio.ok) return;
+    const due = folio.data.amountToMarkPaid ?? folio.data.balanceDue;
+    if (isPositiveAmount(due)) setToCollect(due);
+    else confirmStatus("PAID", "Mark room paid", `Mark ${b.guestName}'s room as paid? Nothing more is owed. The guest gets an email.`);
+  }
+
+  function confirmStatus(to: Schemas["BookingStatus"], label: string, message: string) {
+    ask(label, message, [
+      { text: "Back", style: "cancel" },
+      { text: label, onPress: () => void setStatus(to) },
+    ]);
   }
   const reasonError = validateCancelReason(reason);
 
@@ -225,21 +387,34 @@ function StatusPanel({ booking: b, onChange }: { booking: Booking; onChange: (b:
               title={a.label}
               variant="secondary"
               disabled={action.busy}
-              onPress={() =>
-                ask(a.label, a.to === "PAID" ? `Mark ${b.guestName}'s room (${formatBaht(b.totalPrice)}) as paid? The guest gets an email.` : `${a.label} for ${b.guestName}?`, [
-                  { text: "Back", style: "cancel" },
-                  { text: a.label, onPress: () => void setStatus(a.to) },
-                ])
-              }
+              onPress={() => (a.to === "PAID" ? void markPaid() : confirmStatus(a.to, a.label, `${a.label} for ${b.guestName}?`))}
             />
           ))}
       </Row>
+      {toCollect ? (
+        <View style={{ gap: 8 }}>
+          <Body>{`${formatBaht(toCollect)} is still owed on this booking. Record how it was collected - for part of it, use "Record a payment" below.`}</Body>
+          <Choice options={PAYMENT_METHODS} value={method} onChange={setMethod} />
+          <Row style={{ flexWrap: "wrap" }}>
+            <Button
+              title="Record and mark paid"
+              busy={action.busy}
+              disabled={!method}
+              onPress={() =>
+                method &&
+                confirmAsActor("Mark room paid", `${method.toLowerCase()} payment of ${formatBaht(toCollect)} from ${b.guestName}. The guest gets an email.`, user.name, () => void setStatus("PAID", { payment: { method, amount: toCollect } }), "Record payment")
+              }
+            />
+            <Button title="Back" variant="secondary" disabled={action.busy} onPress={() => setToCollect(null)} />
+          </Row>
+        </View>
+      ) : null}
       {actions.some((a) => a.to === "CANCELLED") ? (
         cancelling ? (
           <View style={{ gap: 8 }}>
             <Field label="Why is it being cancelled?" value={reason} onChangeText={setReason} />
             <Row>
-              <Button title="Cancel booking" variant="danger" busy={action.busy} disabled={!!reasonError} onPress={() => void setStatus("CANCELLED", reason.trim())} />
+              <Button title="Cancel booking" variant="danger" busy={action.busy} disabled={!!reasonError} onPress={() => void setStatus("CANCELLED", { cancellationReason: reason.trim() })} />
               <Button title="Keep it" variant="secondary" onPress={() => setCancelling(false)} />
             </Row>
             <Body muted>The room is released and the guest gets an email.</Body>
@@ -251,6 +426,22 @@ function StatusPanel({ booking: b, onChange }: { booking: Booking; onChange: (b:
       <ErrorText>{action.error}</ErrorText>
     </Card>
   );
+}
+
+/** The folio's lines, zero ones left out except the balance. The server's figures as they are, never added up. */
+function folioRows(f: Schemas["BookingFolio"]): [string, string][] {
+  const rows: [string, string, boolean][] = [
+    ["Room", f.roomTotal, true],
+    ["Early departure charge", f.earlyDepartureFee, isPositiveAmount(f.earlyDepartureFee)],
+    [`Overstay, ${f.overstayNights} night${f.overstayNights === 1 ? "" : "s"}${f.overstayIncludesTonight ? " incl. tonight" : ""}`, f.overstayTotal, isPositiveAmount(f.overstayTotal)],
+    ["Restaurant & spa charges", f.roomChargesGross, isPositiveAmount(f.roomChargesGross)],
+    ["Total", f.folioTotal, true],
+    ["Paid", f.paidTotal, isPositiveAmount(f.paidTotal)],
+    ["Settled outside the system", f.settledOutside, isPositiveAmount(f.settledOutside)],
+    ["Paid in advance (credit)", f.creditBalance, isPositiveAmount(f.creditBalance)],
+    ["Balance due", f.balanceDue, true],
+  ];
+  return rows.filter(([, , show]) => show).map(([label, amount]) => [label, formatBaht(amount)]);
 }
 
 /**
@@ -273,18 +464,12 @@ function Folio({ booking: b, version, onPaid }: { booking: Booking; version: num
       <ErrorText>{folio.error}</ErrorText>
       {folio.data ? (
         <>
-          <Row style={{ justifyContent: "space-between" }}>
-            <Body muted>{`Room${b.status === "PAID" ? " (paid)" : ""}`}</Body>
-            <Body>{formatBaht(folio.data.roomTotal)}</Body>
-          </Row>
-          <Row style={{ justifyContent: "space-between" }}>
-            <Body muted>Restaurant & spa charges still owed</Body>
-            <Body>{formatBaht(folio.data.roomChargesTotal)}</Body>
-          </Row>
-          <Row style={{ justifyContent: "space-between" }}>
-            <Body muted>Stay total</Body>
-            <Body>{formatBaht(folio.data.folioTotal)}</Body>
-          </Row>
+          {folioRows(folio.data).map(([label, amount]) => (
+            <Row key={label} style={{ justifyContent: "space-between" }}>
+              <Body muted style={{ flex: 1 }}>{label}</Body>
+              <Body>{amount}</Body>
+            </Row>
+          ))}
         </>
       ) : folio.loading ? (
         <Loading />
@@ -316,18 +501,10 @@ function Folio({ booking: b, version, onPaid }: { booking: Booking; version: num
       ) : null}
       <ErrorText>{payments.error}</ErrorText>
 
-      {b.status !== "CANCELLED" ? (
+      {isPositiveAmount(folio.data?.balanceDue) ? (
         <View style={{ gap: 8 }}>
           <Label>Record a payment</Label>
-          <Choice
-            options={[
-              { value: "CASH", label: "Cash" },
-              { value: "CARD", label: "Card" },
-              { value: "OTHER", label: "Other" },
-            ]}
-            value={method}
-            onChange={setMethod}
-          />
+          <Choice options={PAYMENT_METHODS} value={method} onChange={setMethod} />
           <Field label="Amount (฿)" value={amount} onChangeText={setAmount} keyboardType="decimal-pad" />
           {amount.trim() && !parsed ? <ErrorText>Enter an amount like 1500 or 1500.50</ErrorText> : null}
           <Button
@@ -349,7 +526,7 @@ function Folio({ booking: b, version, onPaid }: { booking: Booking; version: num
               }, "Record payment")
             }
           />
-          <Body muted>Settles restaurant and spa charges on the room; the room itself is settled with "Mark paid". The server refuses more than is owed.</Body>
+          <Body muted>Any amount up to the balance: restaurant and spa charges are covered first, then the room. The room turns paid by itself once it is covered.</Body>
           <ErrorText>{pay.error}</ErrorText>
         </View>
       ) : null}
