@@ -23,6 +23,7 @@ import {
   stayActions,
   validateCancelReason,
 } from "../../../lib/frontDesk";
+import { recordPayment } from "../../../lib/folioPayment";
 import { useAction, useLoad } from "../../../lib/hooks";
 import { useSignedIn } from "../../../lib/session";
 
@@ -516,7 +517,12 @@ function Folio({ booking: b, version, onPaid }: { booking: Booking; version: num
               parsed &&
               confirmAsActor("Record payment", `${method.toLowerCase()} payment of ${formatBaht(parsed)} on ${b.guestName}'s folio.`, user.name, async () => {
                 const r = await pay.run(() =>
-                  call(api.POST("/bookings/{id}/folio-payments", { params: { path: { id: b.id } }, body: { method, amount: parsed } }), "Could not record the payment."),
+                  recordPayment(
+                    () => call(api.POST("/bookings/{id}/folio-payments", { params: { path: { id: b.id } }, body: { method, amount: parsed } }), "Could not record the payment."),
+                    () => call(api.GET("/bookings/{id}/folio-payments", { params: { path: { id: b.id } } }), "Could not load payments."),
+                    payments.data ? payments.data.map((p) => p.id) : null,
+                    { method, amount: parsed },
+                  ),
                 );
                 if (r.ok) {
                   setAmount("");
