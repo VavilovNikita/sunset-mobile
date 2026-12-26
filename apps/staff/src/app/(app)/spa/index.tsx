@@ -7,6 +7,7 @@ import { formatClock, hotelDateKey } from "@sunset/core";
 import { Body, Button, ErrorText, Field, Label, Loading, Screen, Title, colors } from "@sunset/ui";
 import { DateStepper } from "../../../components/DateStepper";
 import { RequireCapability } from "../../../components/Guard";
+import { can } from "../../../lib/access";
 import { useAction, useLoad } from "../../../lib/hooks";
 import { appointmentAt, fromMinutes, slotStarts, toMinutes } from "../../../lib/spa";
 import { useSignedIn } from "../../../lib/session";
@@ -15,7 +16,7 @@ type Appointment = Schemas["SpaAppointment"];
 
 export default function SpaSchedule() {
   return (
-    <RequireCapability capability="spa.use">
+    <RequireCapability capability="spa.view">
       <SpaBody />
     </RequireCapability>
   );
@@ -25,7 +26,8 @@ const CELL_W = 112;
 const CELL_H = 44;
 
 function SpaBody() {
-  const { api } = useSignedIn();
+  const { api, user } = useSignedIn();
+  const mayBook = can(user, "spa.use");
   const params = useLocalSearchParams<{ date?: string }>();
   const [date, setDate] = useState(params.date ?? hotelDateKey(new Date()));
   const schedule = useLoad(() => call(api.GET("/spa-appointments", { params: { query: { date } } }), "Could not load the spa schedule."), [api, date], {
@@ -63,7 +65,8 @@ function SpaBody() {
                     <Pressable
                       key={t.id}
                       role="button"
-                      aria-label={appt ? `${appt.guestName} at ${formatClock(appt.startTime)} on ${t.label}` : `Book ${t.label} at ${slot}`}
+                      aria-label={appt ? `${appt.guestName} at ${formatClock(appt.startTime)} on ${t.label}` : mayBook ? `Book ${t.label} at ${slot}` : `${t.label} free at ${slot}`}
+                      disabled={!appt && !mayBook}
                       onPress={() =>
                         appt ? setSelected(appt) : router.push({ pathname: "/spa/book", params: { date, tableId: t.id, startTime: slot } })
                       }
@@ -89,13 +92,13 @@ function SpaBody() {
           </View>
         </ScrollView>
       ) : null}
-      {data ? <Body muted>{`Open ${formatClock(data.openingTime)}–${formatClock(data.closingTime)}. Tap a free cell to book, a booking to change it.`}</Body> : null}
-      {selected ? <AppointmentSheet appointment={selected} onClose={() => setSelected(null)} onChanged={() => void schedule.reload()} /> : null}
+      {data ? <Body muted>{`Open ${formatClock(data.openingTime)}–${formatClock(data.closingTime)}. ${mayBook ? "Tap a free cell to book, a booking to change it." : "Tap a booking to see it."}`}</Body> : null}
+      {selected ? <AppointmentSheet appointment={selected} readOnly={!mayBook} onClose={() => setSelected(null)} onChanged={() => void schedule.reload()} /> : null}
     </Screen>
   );
 }
 
-function AppointmentSheet({ appointment, onClose, onChanged }: { appointment: Appointment; onClose: () => void; onChanged: () => void }) {
+function AppointmentSheet({ appointment, readOnly, onClose, onChanged }: { appointment: Appointment; readOnly: boolean; onClose: () => void; onChanged: () => void }) {
   const { api } = useSignedIn();
   const action = useAction();
   const [cancelling, setCancelling] = useState(false);
@@ -150,7 +153,7 @@ function AppointmentSheet({ appointment, onClose, onChanged }: { appointment: Ap
           {appointment.missingTreatmentNames.length > 0 ? (
             <ErrorText>{`Not billed yet: ${appointment.missingTreatmentNames.join(", ")}`}</ErrorText>
           ) : null}
-          {appointment.status === "BOOKED" && !cancelling ? (
+          {!readOnly && appointment.status === "BOOKED" && !cancelling ? (
             <>
               <Button title="Completed" busy={action.busy} onPress={() => void setStatus("COMPLETED")} />
               <Button title="No-show" variant="secondary" disabled={action.busy} onPress={() => void setStatus("NO_SHOW")} />
@@ -163,7 +166,7 @@ function AppointmentSheet({ appointment, onClose, onChanged }: { appointment: Ap
               <Button title="Cancel booking" variant="danger" busy={action.busy} disabled={reason.trim().length < 3} onPress={() => void setStatus("CANCELLED", reason.trim())} />
             </>
           ) : null}
-          {appointment.orderId ? (
+          {readOnly ? null : appointment.orderId ? (
             <Button
               title="Open bill"
               variant="secondary"

@@ -28,23 +28,27 @@ describe("what each role can do (mirrors SecurityConfig)", () => {
     ["spa.use", "WAITER", false],
     ["spa.use", "CASHIER", true],
     ["attendance.today", "CASHIER", false],
-    ["attendance.today", "MANAGER", true],
+    ["attendance.today", "MANAGER", false],
+    ["attendance.today", "ADMIN", true],
+    ["settings.terminals", "MANAGER", false],
+    ["settings.terminals", "ADMIN", true],
   ];
   it.each(cases)("%s for %s -> %s", (capability, role, expected) => {
     expect(can(user(role), capability)).toBe(expected);
   });
 });
 
-describe("HR opens nothing in the app", () => {
+describe("HR opens attendance and nothing else", () => {
   // The HR director decides shift requests on the web admin and in the Telegram bot; none of that is in this app,
-  // and a function never lifts the role: an HR waiter sees exactly what a plain waiter sees.
-  it("a WAITER with HR gets the same capabilities and the same menu as a plain WAITER", () => {
+  // and a function never lifts the role.
+  it("adds attendance to any role and changes no other capability or menu entry", () => {
     const capabilities: Capability[] = [
       "pos.use", "pos.takePayment", "pos.voidSentItem", "pos.roomChargeSearch", "shift.manage", "print.queue", "print.printers", "housekeeping.view",
-      "housekeeping.change", "maintenance.view", "maintenance.report", "maintenance.changeStatus", "spa.use", "roster.mine", "attendance.today",
+      "housekeeping.change", "maintenance.view", "maintenance.report", "maintenance.changeStatus", "spa.view", "spa.use", "roster.mine",
       "settings.manage", "settings.admin", "reports", "frontdesk",
     ];
     for (const role of ["WAITER", "CASHIER", "MANAGER", "ADMIN"] as Role[]) {
+      expect(can(user(role, ["HR"]), "attendance.today")).toBe(true);
       for (const capability of capabilities) {
         expect(can(user(role, ["HR"]), capability), `${role} ${capability}`).toBe(can(user(role), capability));
       }
@@ -64,6 +68,19 @@ describe("job functions are their own axis", () => {
   it("a function never lifts the role: an ENGINEER WAITER still can't take payments", () => {
     expect(can(user("WAITER", ["ENGINEER", "THERAPIST"]), "pos.takePayment")).toBe(false);
     expect(can(user("WAITER", ["THERAPIST"]), "spa.use")).toBe(false);
+  });
+});
+
+describe("functions that open one thing", () => {
+  it("a HOUSEKEEPER marks rooms clean whatever the role", () => {
+    expect(can(user("WAITER", ["HOUSEKEEPER"]), "housekeeping.change")).toBe(true);
+    expect(can(user("WAITER", ["HOUSEKEEPER"]), "frontdesk")).toBe(false);
+  });
+  it("a THERAPIST reads the spa schedule but books and bills nothing", () => {
+    const therapist = user("WAITER", ["THERAPIST"]);
+    expect(can(therapist, "spa.view")).toBe(true);
+    expect(can(therapist, "spa.use")).toBe(false);
+    expect(homeEntriesFor(therapist).map((e) => e.href)).toContain("/spa");
   });
 });
 

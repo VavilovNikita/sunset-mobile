@@ -65,7 +65,7 @@ function RosterBody() {
   );
 }
 
-/** Who's on shift right now, from the fingerprint punches - MANAGER+, same floor as the rest of attendance. */
+/** Who's on shift right now, from the fingerprint punches - ADMIN or the HR function, like the rest of attendance. */
 function AttendanceToday() {
   const { api } = useSignedIn();
   const today = useLoad(() => call(api.GET("/attendance/today"), "Could not load attendance."), [api], { pollMs: 60_000 });

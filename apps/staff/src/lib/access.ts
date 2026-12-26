@@ -26,14 +26,16 @@ export type Capability =
   | "print.queue" // /print-jobs/** - WAITER+
   | "print.printers" // GET /printers (per-printer health) - MANAGER+
   | "housekeeping.view" // GET /room-units - WAITER+
-  | "housekeeping.change" // PATCH /room-units/{id}/housekeeping - CASHIER+
+  | "housekeeping.change" // PATCH /room-units/{id}/housekeeping, GET /housekeeping/rooms - CASHIER+ or HOUSEKEEPER
   | "maintenance.view" // GET /maintenance-tasks - any staff
   | "maintenance.report" // POST /maintenance-tasks - any staff
   | "maintenance.changeStatus" // PATCH .../status - ENGINEER function, or MANAGER+
-  | "spa.use" // /spa-appointments/** - CASHIER+
+  | "spa.view" // GET /spa-appointments - CASHIER+ or THERAPIST
+  | "spa.use" // every spa write - CASHIER+
   | "roster.mine" // GET /roster/me - any staff
-  | "attendance.today" // GET /attendance/today - MANAGER+
-  | "settings.manage" // /menu writes, /tables, /rooms, /room-units, /pricing, /printers, /attendance/**, /roster - MANAGER+
+  | "attendance.today" // GET /attendance/today - ADMIN or HR, not MANAGER
+  | "settings.manage" // /menu writes, /tables, /rooms, /room-units, /pricing, /printers, GET /roster - MANAGER+
+  | "settings.terminals" // /attendance/devices/** - ADMIN only
   | "settings.admin" // /users/**, /settings/** - ADMIN only
   | "reports" // GET /reports/manager|occupancy|market-segment|pos-sales-mix|forecast, GET /audit-log - MANAGER+
   | "frontdesk" // GET /bookings/**, check-in/out, folio payments, /guests/**, /property-map, /night-audit, /reports/in-house - CASHIER+
@@ -50,18 +52,24 @@ export function can(user: StaffUser, capability: Capability): boolean {
     case "pos.takePayment":
     case "pos.roomChargeSearch":
     case "shift.manage":
-    case "housekeeping.change":
     case "spa.use":
     case "frontdesk":
       return hasRoleAtLeast(user.role, "CASHIER");
     case "pos.voidSentItem":
     case "print.printers":
-    case "attendance.today":
     case "reports":
     case "settings.manage":
       return hasRoleAtLeast(user.role, "MANAGER");
     case "settings.admin":
+    case "settings.terminals":
       return user.role === "ADMIN";
+    case "housekeeping.change":
+      return user.functions.includes("HOUSEKEEPER") || hasRoleAtLeast(user.role, "CASHIER");
+    case "spa.view":
+      return user.functions.includes("THERAPIST") || hasRoleAtLeast(user.role, "CASHIER");
+    case "attendance.today":
+      // Staff data is sensitive: a manager works with shifts only (SecurityConfig#adminOrHr).
+      return user.functions.includes("HR") || user.role === "ADMIN";
     case "maintenance.changeStatus":
       // A job function is its own axis, never part of the ladder: a WAITER who is also an
       // ENGINEER may close a task; a MANAGER may as an explicit fallback (SecurityConfig#engineerOrManagerPlus).
@@ -85,7 +93,7 @@ export const HOME_ENTRIES: HomeEntry[] = [
   { href: "/pos", label: "Tables & orders", capability: "pos.use", group: "Restaurant" },
   { href: "/shift", label: "Cash shift", capability: "shift.manage", group: "Restaurant" },
   { href: "/print", label: "Printing", capability: "print.queue", group: "Restaurant" },
-  { href: "/spa", label: "Spa schedule", capability: "spa.use", group: "Spa" },
+  { href: "/spa", label: "Spa schedule", capability: "spa.view", group: "Spa" },
   { href: "/reports", label: "Reports", capability: "reports", group: "Reports" },
   { href: "/history", label: "History", capability: "reports", group: "Reports" },
   { href: "/roster", label: "My schedule", capability: "roster.mine", group: "Staff" },

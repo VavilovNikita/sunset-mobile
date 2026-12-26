@@ -8,7 +8,7 @@ import { useSignedIn } from "../../../lib/session";
 
 export default function Devices() {
   return (
-    <RequireCapability capability="settings.manage">
+    <RequireCapability capability="settings.terminals">
       <DevicesBody />
     </RequireCapability>
   );

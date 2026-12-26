@@ -11,13 +11,13 @@ const PAGES = [
   { href: "/settings/rates", label: "Rates", hint: "Nightly prices by room type", admin: false },
   { href: "/settings/roster", label: "Roster", hint: "Who works which shift, day by day", admin: false },
   { href: "/settings/printers", label: "Printers", hint: "Status and test prints", admin: false },
-  { href: "/settings/devices", label: "Fingerprint terminals", hint: "Status and resync", admin: false },
+  { href: "/settings/devices", label: "Fingerprint terminals", hint: "Status and resync", admin: true },
   { href: "/settings/users", label: "Users", hint: "Accounts, roles, passwords", admin: true },
   { href: "/settings/emails", label: "Guest emails", hint: "Pre-arrival, post-stay and win-back emails", admin: true },
 ];
 
 /**
- * MANAGER+ (ADMIN for users and guest emails, like /users/** and /settings/** on the server).
+ * MANAGER+ (ADMIN for terminals, users and guest emails, as on the server).
  * Excel imports/exports, map placement and photo uploads stay on the web admin - they need a desk.
  */
 export default function Settings() {
