@@ -22,6 +22,7 @@ import {
   validateCancelReason,
   validateVoidReason,
 } from "../../../../lib/pos";
+import { ITEM_NOT_KNOWN, quantityOnTicket, sendOrLook, startedTicket, TICKET_NOT_KNOWN } from "../../../../lib/lostAnswer";
 import { useSignedIn } from "../../../../lib/session";
 
 type Order = Schemas["Order"];
@@ -77,17 +78,28 @@ function OrderBody() {
           error={menu.error}
           onAdd={async (item) => {
             if (order.data) {
-              const r = await call(
-                api.POST("/orders/{id}/items", { params: { path: { id: order.data.id } }, body: [{ menuItemId: item.id, quantity: 1 }] }),
-                "Could not add the item.",
+              const ticket = order.data;
+              const r = await sendOrLook(
+                () =>
+                  call(
+                    api.POST("/orders/{id}/items", { params: { path: { id: ticket.id } }, body: [{ menuItemId: item.id, quantity: 1 }] }),
+                    "Could not add the item.",
+                  ),
+                () => call(api.GET("/orders/{id}", { params: { path: { id: ticket.id } } }), "Could not load the order."),
+                (now) => (quantityOnTicket(now, item.id) > quantityOnTicket(ticket, item.id) ? now : null),
+                ITEM_NOT_KNOWN,
               );
               if (r.ok) order.apply(r.data);
               return r;
             }
             // Opening a table creates nothing; the first item creates the order with that line.
-            const r = await call(
-              api.POST("/orders", { body: { tableId: params.tableId ?? null, items: [{ menuItemId: item.id, quantity: 1 }] } }),
-              "Could not start the order.",
+            const tableId = params.tableId ?? null;
+            const r = await sendOrLook(
+              () => call(api.POST("/orders", { body: { tableId, items: [{ menuItemId: item.id, quantity: 1 }] } }), "Could not start the order."),
+              // A ticket with no table can't be told from a colleague's: never guessed.
+              tableId === null ? null : () => call(api.GET("/orders", { params: { query: { status: "OPEN", tableId } } }), "Could not load orders."),
+              (now) => (tableId === null ? null : startedTicket(now, tableId, item.id)),
+              TICKET_NOT_KNOWN,
             );
             if (r.ok) router.replace(`/pos/order/${r.data.id}`);
             return r;

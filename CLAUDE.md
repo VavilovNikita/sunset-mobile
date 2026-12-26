@@ -38,8 +38,9 @@ thousands. Never strip commas with a `replace` - it turned 7,50 into 750.
 Shift close shows the server's totals and the counted figure only - there's no server field for
 "expected cash" yet, so the app doesn't compute one (see "Known gaps").
 
-A folio payment goes through `recordPayment` (`apps/staff/src/lib/folioPayment.ts`, the web's `lib/folioPaymentClient.ts`): a lost
-answer is not a lost payment, so the booking's payments are read before anyone is told to try again.
+A write that isn't safe to repeat (a folio payment, a table's first item, a dish) goes through `sendOrLook`
+(`apps/staff/src/lib/lostAnswer.ts`): a lost answer is not a lost request, so the server is asked what it has before
+anyone is told to try again.
 
 ## Dates
 
