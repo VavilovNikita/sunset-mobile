@@ -19,7 +19,7 @@ export default function Bookings() {
 type StatusFilter = "ALL" | Schemas["BookingStatus"];
 const PAGE_SIZE = 25;
 
-/** Search by guest, email, phone or reference (GET /bookings/search), newest arrivals first. */
+/** Search by guest, email, phone or reference (GET /bookings/search), in the server's own order: who is here, then who comes next, then the past. */
 function BookingsBody() {
   const { api } = useSignedIn();
   const [typed, setTyped] = useState("");
@@ -30,7 +30,7 @@ function BookingsBody() {
     () =>
       call(
         api.GET("/bookings/search", {
-          params: { query: { q: q || undefined, status: status === "ALL" ? undefined : status, sort: "CHECK_IN", direction: "DESC", page: 0, pageSize: Math.min(PAGE_SIZE * pages, 200) } },
+          params: { query: { q: q || undefined, status: status === "ALL" ? undefined : status, page: 0, pageSize: Math.min(PAGE_SIZE * pages, 200) } },
         }),
         "Could not search bookings.",
       ),

@@ -51,9 +51,11 @@ export const CHANNEL_OPTIONS: { value: Schemas["BookingChannel"]; label: string 
 /**
  * Calendar segments occupying a night in [from, toExclusive). Occupancy is checkIn <= night < end,
  * where end is checkOut - or, for a guest still checked in past it, `overstayUntil` (the server's
- * OverstayRule; also exclusive), so an overdue guest stays on the calendar.
+ * OverstayRule; also exclusive), so an overdue guest stays on the calendar. A guest whose new room isn't
+ * picked is still in the old one tonight (`waitingForRoomNight`) although that part of the stay is over.
  */
-export function segmentsInRange<T extends { checkIn: string; checkOut: string; overstayUntil?: string }>(rows: T[], from: string, toExclusive: string): T[] {
+export function segmentsInRange<T extends { checkIn: string; checkOut: string; overstayUntil?: string; waitingForRoomNight?: string }>(rows: T[], from: string, toExclusive: string): T[] {
   const end = (r: T) => (r.overstayUntil && r.overstayUntil > r.checkOut ? r.overstayUntil : r.checkOut);
-  return rows.filter((r) => r.checkIn < toExclusive && end(r) > from).sort((a, b) => a.checkIn.localeCompare(b.checkIn));
+  const waits = (r: T) => !!r.waitingForRoomNight && r.waitingForRoomNight >= from && r.waitingForRoomNight < toExclusive;
+  return rows.filter((r) => (r.checkIn < toExclusive && end(r) > from) || waits(r)).sort((a, b) => a.checkIn.localeCompare(b.checkIn));
 }

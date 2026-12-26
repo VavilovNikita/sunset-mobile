@@ -27,7 +27,7 @@ export default function RoomsMap() {
 function accentFor(u: Unit): string | undefined {
   if (!u.isActive) return colors.ink3;
   if (u.activeBlock || (u.currentBooking?.overdueDays ?? 0) > 0) return colors.coral;
-  if (u.currentBooking && isPositiveAmount(u.currentBooking.outstandingBalance)) return colors.amber;
+  if (u.currentBooking && (u.currentBooking.owes || u.currentBooking.pendingRoomMove || u.waitingArrival)) return colors.amber;
   if (u.housekeepingStatus === "DIRTY") return colors.sand;
   if (!u.currentBooking) return colors.sea;
   return undefined;
@@ -43,6 +43,12 @@ function RoomsBody() {
       <ErrorText>{map.error}</ErrorText>
       {map.loading && !map.data ? <Loading /> : null}
       {map.data && units.length === 0 ? <Body muted>No rooms are set up.</Body> : null}
+      {(map.data?.arrivalsWithoutRoom ?? []).map((a) => (
+        <Card key={a.bookingId} accent={colors.amber} onPress={() => router.push(`/bookings/${a.bookingId}`)}>
+          <Body>{a.guestName}</Body>
+          <Body muted>{`${a.roomNeeded.roomName} · ${a.roomNeeded.reason}`}</Body>
+        </Card>
+      ))}
       {types.map((type) => (
         <View key={type} style={{ gap: 8 }}>
           <Label>{type}</Label>
@@ -62,7 +68,10 @@ function RoomsBody() {
                   </Row>
                   {c ? <Body muted>{`${c.guestName} · ${OCCUPANCY_LABELS[c.occupancyStatus]} · out ${formatDate(c.checkOut)}`}</Body> : <Body muted>Free</Body>}
                   {overdue ? <Badge text={overdue} color={colors.coralDeep} /> : null}
-                  {c && isPositiveAmount(c.outstandingBalance) ? <Badge text={`Owes ${formatBaht(c.outstandingBalance)}`} color={colors.amber} /> : null}
+                  {c?.owes && isPositiveAmount(c.outstandingBalance) ? <Badge text={`Owes ${formatBaht(c.outstandingBalance)}`} color={colors.amber} /> : null}
+                  {c?.pendingRoomMove ? <Body>{c.pendingRoomMove.reason}</Body> : null}
+                  {c?.roomStillHeld ? <Body>{c.roomStillHeld.reason}</Body> : null}
+                  {u.waitingArrival ? <Body>{`${u.waitingArrival.guestName} arrives into this room today and can't be checked in yet.`}</Body> : null}
                   {u.activeBlock ? <Body muted>{`Blocked ${formatDate(u.activeBlock.fromDate)} → ${formatDate(u.activeBlock.toDate)}: ${u.activeBlock.reason}`}</Body> : null}
                   {u.openMaintenanceTask ? <Body muted>{`Maintenance: ${u.openMaintenanceTask.description}`}</Body> : null}
                 </Card>

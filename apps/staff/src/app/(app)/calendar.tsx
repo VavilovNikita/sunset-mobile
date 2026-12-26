@@ -66,7 +66,7 @@ function CalendarBody() {
                     ))}
                     {stays.map((s) => (
                       <Row key={s.segmentId} style={{ justifyContent: "space-between" }}>
-                        <Body style={{ flex: 1 }} >{`${formatDate(s.checkIn)} → ${formatDate(s.checkOut)} · ${s.guestName}`}</Body>
+                        <Body style={{ flex: 1 }} >{`${formatDate(s.checkIn)} → ${formatDate(s.checkOut)} · ${s.guestName}${s.waitingForRoomNight ? " · waiting for a new room" : ""}`}</Body>
                         <Button title={s.overstayUntil ? "Overdue" : STATUS_LABELS[s.status]} variant="secondary" onPress={() => router.push(`/bookings/${s.bookingId}`)} />
                       </Row>
                     ))}

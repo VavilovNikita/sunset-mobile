@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Image, Pressable, Text, View } from "react-native";
 import type { Schemas } from "@sunset/api-client/guest";
 import { formatBaht } from "@sunset/core";
 import { Body, Button, Card, Choice, Label, Row, colors } from "@sunset/ui";
 import { addToCart, cartCount, removeFromCart, type CartLine } from "../lib/cart";
+import { menuImageUrl } from "../lib/config";
+import { photoCredit } from "../lib/menuPhoto";
 
 type MenuItem = Schemas["MenuItem"];
 
@@ -21,10 +23,12 @@ export function MenuCart({ menu, busy, onSend, sendLabel }: { menu: MenuItem[]; 
   return (
     <View style={{ gap: 12 }}>
       <Choice options={categories.map((c) => ({ value: c, label: c }))} value={category} onChange={setCategory} />
+      {shown.some((item) => item.imagePath) ? <Body muted>Photos are illustrative.</Body> : null}
       {shown.map((item) => {
         const qty = cart.find((l) => l.menuItemId === item.id)?.quantity ?? 0;
         return (
           <Card key={item.id}>
+            <Photo item={item} />
             <Row style={{ justifyContent: "space-between" }}>
               <Body style={{ flex: 1 }}>{item.name}</Body>
               <Body muted>{formatBaht(item.price)}</Body>
@@ -55,6 +59,20 @@ export function MenuCart({ menu, busy, onSend, sendLabel }: { menu: MenuItem[]; 
           if (await onSend(cart)) setCart([]);
         }}
       />
+    </View>
+  );
+}
+
+/** The dish's photo. A file that is gone shows nothing rather than a broken frame - the menu works without it. */
+function Photo({ item }: { item: MenuItem }) {
+  const url = menuImageUrl(item.imagePath);
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!url || failed === url) return null;
+  const credit = photoCredit(item);
+  return (
+    <View style={{ gap: 4 }}>
+      <Image source={{ uri: url }} onError={() => setFailed(url)} style={{ width: "100%", height: 160, borderRadius: 8 }} aria-label={`Photo of ${item.name}`} />
+      {credit ? <Text style={{ color: colors.creamMuted, fontSize: 11 }}>{credit}</Text> : null}
     </View>
   );
 }

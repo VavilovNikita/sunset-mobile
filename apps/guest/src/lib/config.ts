@@ -8,6 +8,11 @@ export const API_BASE_URL: string | null = process.env.EXPO_PUBLIC_API_BASE_URL?
  */
 export const SITE_ORIGIN: string | null = process.env.EXPO_PUBLIC_SITE_ORIGIN?.trim().replace(/\/+$/, "") || null;
 
+/** A menu photo is always a staff upload, served by the API; null when the item has none. */
+export function menuImageUrl(path: string | null | undefined): string | null {
+  return path?.startsWith("/uploads/") && API_BASE_URL ? `${API_BASE_URL}${path}` : null;
+}
+
 /**
  * Room.images mixes the site's bundled photos (`/images/...`, served by the website) and
  * staff uploads (`/uploads/...`, served by the API) - same split as sunset-beach lib/backend.ts.

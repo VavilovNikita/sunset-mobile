@@ -23,6 +23,11 @@ describe("calendar rows in a range", () => {
   it("keeps stays that occupy a night in [from, to); the departure day is free", () => {
     expect(segmentsInRange(rows, "2026-10-04", "2026-10-18").map((r) => r.id)).toEqual(["late", "b"]);
   });
+  it("keeps a guest waiting for a new room in the old one, though that part of the stay is over", () => {
+    const waiting = [{ id: "w", checkIn: "2026-10-01", checkOut: "2026-10-03", waitingForRoomNight: "2026-10-05" }];
+    expect(segmentsInRange(waiting, "2026-10-05", "2026-10-19").map((r) => r.id)).toEqual(["w"]);
+    expect(segmentsInRange(waiting, "2026-10-06", "2026-10-20")).toEqual([]);
+  });
   it("keeps an overstaying guest through their overstay (overstayUntil is exclusive, like checkOut)", () => {
     expect(segmentsInRange(rows, "2026-10-04", "2026-10-05").map((r) => r.id)).toEqual(["late", "b"]);
     expect(segmentsInRange(rows, "2026-10-05", "2026-10-06").map((r) => r.id)).toEqual(["b"]);

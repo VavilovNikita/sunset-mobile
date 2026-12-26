@@ -4,6 +4,7 @@ import { orderSessionState, parseOrderQr } from "../src/lib/orderQr";
 import { canOrderRoomService, validateGuestDetails, validateStay } from "../src/lib/stay";
 
 const origins = ["https://sunsetsamui.com"];
+import { photoCredit } from "../src/lib/menuPhoto";
 
 describe("table QR codes", () => {
   it("reads the code the staff POS prints", () => {
@@ -73,5 +74,17 @@ describe("pasted reset link", () => {
     expect(resetTokenFrom("AbC_def-1234567890xyz")).toBe("AbC_def-1234567890xyz");
     expect(resetTokenFrom("hello")).toBeNull();
     expect(resetTokenFrom("")).toBeNull();
+  });
+});
+
+describe("menu photos", () => {
+  it("credits a photo only where its licence asks for it", () => {
+    const item = (imageLicense: string | null, imageCredit: string | null = "Ann") => ({ imagePath: "/uploads/menu/1/a.jpg", imageLicense, imageCredit });
+    expect(photoCredit(item("CC BY-SA 4.0"))).toBe("Photo: Ann, CC BY-SA 4.0");
+    expect(photoCredit(item("CC BY 2.0", null))).toBe("Photo: CC BY 2.0");
+    expect(photoCredit(item("CC0"))).toBeNull();
+    expect(photoCredit(item("Unsplash License"))).toBeNull();
+    expect(photoCredit(item(null))).toBeNull();
+    expect(photoCredit({ ...item("CC BY 2.0"), imagePath: null })).toBeNull();
   });
 });

@@ -3,7 +3,7 @@ import { View } from "react-native";
 import { router } from "expo-router";
 import { call } from "@sunset/api-client";
 import type { Schemas } from "@sunset/api-client/staff";
-import { addDays, formatBaht, formatDate, formatTimestamp, hotelDateKey } from "@sunset/core";
+import { addDays, formatBaht, formatDate, formatTimestamp, hotelDateKey, isPositiveAmount } from "@sunset/core";
 import { Body, Button, Card, ErrorText, Field, Label, Loading, Row, Screen, colors } from "@sunset/ui";
 import { RequireCapability } from "../../components/Guard";
 import { DateStepper } from "../../components/DateStepper";
@@ -19,6 +19,12 @@ export default function NightAudit() {
   );
 }
 
+/** What this row needs from the desk, in the server's figures and words. */
+function auditNote(b: Schemas["NightAuditBooking"]): string | null {
+  if (b.unpaidOverstayNights > 0) return `Staying past check-out · ${b.unpaidOverstayNights} night${b.unpaidOverstayNights === 1 ? "" : "s"}${b.unpaidOverstayValue ? ` · ${formatBaht(b.unpaidOverstayValue)}` : ""}`;
+  return b.checkInClosedReason ?? b.checkInRoomNeeded?.reason ?? null;
+}
+
 function Missed({ title, rows, empty }: { title: string; rows: Schemas["NightAuditBooking"][]; empty: string }) {
   return (
     <View style={{ gap: 8 }}>
@@ -28,6 +34,8 @@ function Missed({ title, rows, empty }: { title: string; rows: Schemas["NightAud
         <Card key={b.id} accent={colors.coral} onPress={() => router.push(`/bookings/${b.id}`)}>
           <Body>{b.guestName}</Body>
           <Body muted>{`${b.roomName}${b.roomUnitLabel ? ` · ${b.roomUnitLabel}` : ""} · ${formatDate(b.checkIn)} → ${formatDate(b.checkOut)}`}</Body>
+          {auditNote(b) ? <Body>{auditNote(b)}</Body> : null}
+          {b.balanceDue && isPositiveAmount(b.balanceDue) ? <Body>{`Owes ${formatBaht(b.balanceDue)}`}</Body> : null}
         </Card>
       ))}
     </View>
@@ -60,7 +68,9 @@ function NightAuditBody() {
       {a ? (
         <>
           <Missed title="Missed arrivals" rows={a.missedArrivals} empty="Every arrival was checked in or marked." />
+          <Missed title="Never arrived - mark no-show or cancel" rows={a.notArrived} empty="No past stay is left open." />
           <Missed title="Missed departures" rows={a.missedDepartures} empty="Every departure was checked out." />
+          <Missed title="Unpaid balances" rows={a.unpaidBalances} empty="No finished stay owes anything." />
           <Card>
             <Label>The night in numbers</Label>
             <Row style={{ justifyContent: "space-between" }}>
@@ -93,7 +103,7 @@ function NightAuditBody() {
                 title="Close date"
                 busy={close.busy}
                 onPress={() =>
-                  ask("Close the night audit", `Record that ${formatDate(date)} was reviewed?${a.missedArrivals.length + a.missedDepartures.length > 0 ? " There are still missed arrivals or departures." : ""}`, [
+                  ask("Close the night audit", `Record that ${formatDate(date)} was reviewed?${a.missedArrivals.length + a.notArrived.length + a.missedDepartures.length + a.unpaidBalances.length > 0 ? " There are still open items above." : ""}`, [
                     { text: "Back", style: "cancel" },
                     { text: "Close date", onPress: () => void doClose() },
                   ])
