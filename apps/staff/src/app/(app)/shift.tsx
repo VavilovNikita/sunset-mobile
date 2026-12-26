@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { call } from "@sunset/api-client";
 import type { Schemas } from "@sunset/api-client/staff";
-import { formatBaht, formatTimestamp } from "@sunset/core";
-import { Body, Button, Card, ErrorText, Field, Label, Loading, Row, Screen, Title } from "@sunset/ui";
+import { formatBaht, formatTimestamp, isPositiveAmount } from "@sunset/core";
+import { Body, Button, Card, ErrorText, Field, Label, Loading, Row, Screen, Title, colors } from "@sunset/ui";
 import { RequireCapability } from "../../components/Guard";
 import { confirmAsActor } from "../../components/ActorConfirm";
 import { parseCashAmount } from "../../lib/cashInput";
@@ -33,6 +33,8 @@ function ShiftBody() {
   const [notes, setNotes] = useState("");
   const open = useAction();
   const close = useAction();
+  // The server names other people's orders still open; closing doesn't wait for them, but somebody has to know.
+  const [closedWarning, setClosedWarning] = useState<string | null>(null);
 
   if (current.loading && !current.data) return <Loading />;
   if (current.error) {
@@ -49,6 +51,7 @@ function ShiftBody() {
     return (
       <Screen>
         <Title>No open shift</Title>
+        {closedWarning ? <Card accent={colors.amber}><Body>{closedWarning}</Body></Card> : null}
         <Body muted>Count the cash float in the drawer before you start.</Body>
         <Field label="Opening cash float" value={float} onChangeText={setFloat} keyboardType="decimal-pad" />
         <Button
@@ -59,7 +62,10 @@ function ShiftBody() {
             amount !== null &&
             confirmAsActor("Open cash shift", `Open a shift with a float of ${formatBaht(amount.toFixed(2))}.`, user.name, async () => {
               const r = await open.run(() => call(api.POST("/shifts/open", { body: { openingCashFloat: amount } }), "Could not open the shift."));
-              if (r.ok) current.apply(r.data);
+              if (r.ok) {
+                setClosedWarning(null);
+                current.apply(r.data);
+              }
             }, "Open shift")
           }
         />
@@ -83,9 +89,16 @@ function ShiftBody() {
         {totals ? (
           <>
             <Row style={{ justifyContent: "space-between" }}>
-              <Label>Cash taken</Label>
+              <Label>Cash for orders</Label>
               <Body>{formatBaht(totals.cash)}</Body>
             </Row>
+            {/* Taken at the desk for rooms: it is in the same drawer, so it belongs in the count. */}
+            {isPositiveAmount(totals.folioCash) ? (
+              <Row style={{ justifyContent: "space-between" }}>
+                <Label>Cash for rooms</Label>
+                <Body>{formatBaht(totals.folioCash)}</Body>
+              </Row>
+            ) : null}
             <Row style={{ justifyContent: "space-between" }}>
               <Label>Card</Label>
               <Body>{formatBaht(totals.card)}</Body>
@@ -100,10 +113,10 @@ function ShiftBody() {
         <ErrorText>{summary.error}</ErrorText>
       </Card>
       <Body muted>
-        Count the drawer and enter what is actually there. The server works out any difference and prints it on the Z report.
+        Count the drawer - float, cash for orders and cash for rooms - and enter what is actually there. If it does not match, a note saying why is required.
       </Body>
       <Field label="Cash counted" value={counted} onChangeText={setCounted} keyboardType="decimal-pad" />
-      <Field label="Notes (optional)" value={notes} onChangeText={setNotes} maxLength={500} />
+      <Field label="Note (required if the drawer does not match)" value={notes} onChangeText={setNotes} maxLength={500} />
       <Button
         title="Close shift"
         variant="danger"
@@ -121,6 +134,7 @@ function ShiftBody() {
             if (r.ok) {
               setCounted("");
               setNotes("");
+              setClosedWarning(r.data.warning ?? null);
               current.apply(null);
             }
           }, "Close shift")

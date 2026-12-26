@@ -8,6 +8,7 @@ import { Badge, Body, Button, Card, Choice, ErrorText, Field, Label, Loading, Ro
 import { RequireCapability } from "../../../../components/Guard";
 import { confirmAsActor } from "../../../../components/ActorConfirm";
 import { can } from "../../../../lib/access";
+import { roomLabel } from "../../../../lib/frontDesk";
 import { nullOn404, useAction, useLoad } from "../../../../lib/hooks";
 import {
   canEditLine,
@@ -465,11 +466,11 @@ function Payment({ order, onChange }: { order: Order; onChange: (o: Order) => vo
             }}
           />
           <ErrorText>{search.error}</ErrorText>
-          {shownResults?.length === 0 ? <Body muted>No confirmed or paid booking in house today matches.</Body> : null}
+          {shownResults?.length === 0 ? <Body muted>No guest in the house matches.</Body> : null}
           {shownResults?.map((b) => (
             <Card key={b.id} onPress={() => setBooking(b)} accent={chosen?.id === b.id ? colors.sea : undefined}>
               <Body>{b.guestName}</Body>
-              <Body muted>{`${b.roomUnit?.label ?? b.room.name} · ${formatDate(b.checkIn)} → ${formatDate(b.checkOut)}`}</Body>
+              <Body muted>{`${roomLabel(b)} · ${formatDate(b.checkIn)} → ${formatDate(b.checkOut)}`}</Body>
             </Card>
           ))}
           <Button

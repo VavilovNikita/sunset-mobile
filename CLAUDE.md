@@ -32,6 +32,9 @@ device: the guest booking price comes from `GET /public/rooms/{id}/quote`, an or
 `Order.total`/`GuestOrderView.total`, a cart has no total at all. The one exception, as on the web,
 is cash change (`cashChange`): notes in hand minus the server's total, in integer satang.
 
+Typed amounts go through `parseMoneyText` (`@sunset/core`): a comma is the decimal point unless it groups
+thousands. Never strip commas with a `replace` - it turned 7,50 into 750.
+
 Shift close shows the server's totals and the counted figure only - there's no server field for
 "expected cash" yet, so the app doesn't compute one (see "Known gaps").
 
@@ -93,8 +96,8 @@ JavaScript for native modules it doesn't have. A release always uses the product
 
 ## Known gaps (need a backend change first)
 
-- No "my own attendance punches" endpoint for ordinary staff (`/attendance/**` is MANAGER+), so the
-  staff app shows punches only to managers (today's board) and "my schedule" to everyone.
+- No "my own attendance punches" endpoint for ordinary staff (attendance is ADMIN or the HR function), so
+  the staff app shows today's board only to them and "my schedule" to everyone.
 - `ShiftSummary` has no `expectedCash`/`discrepancy`, so the shift screen can't show them without
   computing money on the device.
 - No push notifications in v1 (nothing on the backend sends them yet).

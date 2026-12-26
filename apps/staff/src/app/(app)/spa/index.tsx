@@ -142,6 +142,15 @@ function AppointmentSheet({ appointment, readOnly, onClose, onChanged }: { appoi
     }
   }
 
+  // The linked order misses a treatment (added later, or its order was cancelled): the server adds exactly what is missing.
+  async function billMissing() {
+    const r = await action.run(() => call(api.POST("/spa-appointments/{id}/bill-missing-treatments", { params: { path: { id: appointment.id } } }), "Could not add the missing treatments to the bill."));
+    if (r.ok) {
+      onChanged();
+      onClose();
+    }
+  }
+
   return (
     <Modal transparent animationType="slide" onRequestClose={onClose}>
       <View style={{ flex: 1, justifyContent: "flex-end", backgroundColor: "rgba(0,0,0,0.5)" }}>
@@ -165,6 +174,9 @@ function AppointmentSheet({ appointment, readOnly, onClose, onChanged }: { appoi
               <Field label="Why is it cancelled?" value={reason} onChangeText={setReason} maxLength={500} />
               <Button title="Cancel booking" variant="danger" busy={action.busy} disabled={reason.trim().length < 3} onPress={() => void setStatus("CANCELLED", reason.trim())} />
             </>
+          ) : null}
+          {!readOnly && appointment.status === "COMPLETED" && appointment.orderId && appointment.missingTreatmentNames.length > 0 ? (
+            <Button title="Add to the bill" busy={action.busy} onPress={() => void billMissing()} />
           ) : null}
           {readOnly ? null : appointment.orderId ? (
             <Button

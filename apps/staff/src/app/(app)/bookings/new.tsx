@@ -54,13 +54,18 @@ function NewBookingBody() {
   const save = useAction();
 
   const room = rooms.data?.find((r) => r.id === roomId) ?? null;
-  const quote = useLoad<Schemas["BookingScheduleQuote"] | null>(
-    async () =>
-      roomId
-        ? call(api.POST("/bookings/staff/quote", { body: { roomId, checkIn, checkOut, roomUnitId: unitId } }), "Could not get the price.")
-        : { ok: true as const, data: null as Schemas["BookingScheduleQuote"] | null, status: 200 },
-    [api, roomId, unitId, checkIn, checkOut],
+  // The last answer stays on screen while the next one loads, so each says what it was asked for: a price
+  // for other dates or another room is never shown as this stay's.
+  const asked = [roomId, unitId, checkIn, checkOut].join("|");
+  const latest = useLoad<{ asked: string; quote: Schemas["BookingScheduleQuote"] } | null>(
+    async () => {
+      if (!roomId) return { ok: true as const, data: null, status: 200 };
+      const r = await call(api.POST("/bookings/staff/quote", { body: { roomId, checkIn, checkOut, roomUnitId: unitId } }), "Could not get the price.");
+      return r.ok ? { ...r, data: { asked, quote: r.data } } : r;
+    },
+    [api, asked],
   );
+  const quote = latest.data?.asked === asked ? latest.data.quote : null;
   const errors = validateStaffBooking({ guestName, guestEmail, guestPhone, channel, adults, children });
   const unitOptions = (units.data ?? [])
     .filter((u) => u.roomId === roomId && u.isActive)
@@ -118,15 +123,15 @@ function NewBookingBody() {
       </Card>
       {roomId ? (
         <Card>
-          {quote.loading && !quote.data ? <Loading label="Getting the price…" /> : null}
-          {quote.data ? (
-            quote.data.available ? (
-              <Body>{`${formatBaht(quote.data.totalPrice)} for ${quote.data.nights} night${quote.data.nights === 1 ? "" : "s"}`}</Body>
+          {!quote && !latest.error ? <Loading label="Getting the price…" /> : null}
+          {quote ? (
+            quote.available ? (
+              <Body>{`${formatBaht(quote.totalPrice)} for ${quote.nights} night${quote.nights === 1 ? "" : "s"}`}</Body>
             ) : (
-              <ErrorText>{quote.data.reason ?? "Not available for these dates."}</ErrorText>
+              <ErrorText>{quote.reason ?? "Not available for these dates."}</ErrorText>
             )
           ) : null}
-          <ErrorText>{quote.error}</ErrorText>
+          <ErrorText>{latest.error}</ErrorText>
         </Card>
       ) : null}
       <Field label="Guest name" value={guestName} onChangeText={setGuestName} autoComplete="name" />
@@ -149,7 +154,7 @@ function NewBookingBody() {
         value={purpose}
         onChange={setPurpose}
       />
-      <Button title="Create booking" busy={save.busy} disabled={!roomId || quote.data?.available === false} onPress={() => void create()} />
+      <Button title="Create booking" busy={save.busy} disabled={!roomId || quote?.available === false} onPress={() => void create()} />
       <ErrorText>{save.error}</ErrorText>
     </Screen>
   );
